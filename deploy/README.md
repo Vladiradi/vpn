@@ -21,6 +21,40 @@ docker compose -f docker-compose.control.yml up -d
 - `panel-api` — Go backend
 - `npm` — Nginx Proxy Manager (ingress + TLS)
 
+### Резервное копирование и проверка восстановления
+
+При запущенном локальном control stack создайте разовый backup без запуска дополнительных зависимостей и посмотрите список файлов:
+
+```bash
+cd deploy
+docker compose -f docker-compose.control.yml run --rm --no-deps \
+  backup /backup/run.sh backup
+docker compose -f docker-compose.control.yml exec backup \
+  sh -c 'ls -1t /backups/vpn_*.sql.gz'
+```
+
+Для проверки восстановления выберите файл из списка и задайте его полный путь внутри контейнера:
+
+```bash
+BACKUP_FILE=/backups/vpn_YYYYMMDD_HHMMSS.sql.gz
+```
+
+**Восстанавливайте только в отдельную, специально созданную пустую БД. Никогда не указывайте текущую рабочую БД (`POSTGRES_DB`) как цель.** В примере создаётся новая `vpn_restore_verify` из `template0`; команда завершится ошибкой, если такая БД уже существует, и не удаляет её:
+
+```bash
+docker compose -f docker-compose.control.yml exec postgres \
+  sh -c 'createdb -U "$POSTGRES_USER" --template=template0 vpn_restore_verify'
+docker compose -f docker-compose.control.yml run --rm --no-deps \
+  backup /backup/restore-verify.sh "$BACKUP_FILE" vpn_restore_verify
+```
+
+`restore-verify.sh` проверяет gzip-архив, отклоняет отсутствующую или непустую целевую БД, а также БД источника. Восстановление выполняется в одной транзакции с `ON_ERROR_STOP=1`. После успеха можно проверить объекты в изолированной БД:
+
+```bash
+docker compose -f docker-compose.control.yml exec postgres \
+  sh -c 'psql -U "$POSTGRES_USER" -d vpn_restore_verify -c "\dt"'
+```
+
 ### Логи
 
 Логи **не хранятся в PostgreSQL** и **не в Docker internal json-file**. Все контейнеры отправляют логи по syslog в отдельный контейнер `log-server`, который пишет их в named volume `logs` (`/var/log/vpn/<service>.log`).

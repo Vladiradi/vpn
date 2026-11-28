@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { QRCodeSVG } from "qrcode.react";
-import { listMyDevices, listClientApps, listMySubscriptions, getDeviceConfig, getSubscriptionUrl, type ClientApp } from "@/lib/api";
+import { listMyDevices, listClientApps, listMySubscriptions, getDeviceConfig, getSubscriptionUrl, logout, type ClientApp } from "@/lib/api";
 import { useAuthStore } from "@/lib/store";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -26,7 +26,7 @@ function groupApps(apps: ClientApp[]) {
 export default function DashboardPage() {
   const { t } = useTranslation();
   const router = useRouter();
-  const { token, user, clearAuth } = useAuthStore();
+  const { token, user, refreshToken, clearAuth } = useAuthStore();
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -66,6 +66,12 @@ export default function DashboardPage() {
   }
 
   const isLoading = devicesQuery.isLoading || subsQuery.isLoading || appsQuery.isLoading;
+  const handleLogout = () => {
+    void logout(refreshToken).finally(() => {
+      clearAuth();
+      router.push("/login");
+    });
+  };
 
   return (
     <div className="flex flex-1 flex-col items-center p-4 py-8">
@@ -75,7 +81,7 @@ export default function DashboardPage() {
             <h1 className="text-2xl font-semibold">{t("dashboard.title")}</h1>
             <p className="text-muted-foreground">{user?.email}</p>
           </div>
-          <Button variant="outline" onClick={() => { clearAuth(); router.push("/login"); }}>
+          <Button variant="outline" onClick={handleLogout}>
             {t("nav.logout")}
           </Button>
         </div>

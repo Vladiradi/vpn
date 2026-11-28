@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Hard limits for the MVP.
@@ -16,10 +18,23 @@ const (
 // ErrLimitExceeded is returned when a device limit would be exceeded.
 var ErrLimitExceeded = errors.New("device limit exceeded")
 
-// CheckLimits verifies that creating a device for userID on nodeID does not exceed limits.
+// Queryer is implemented by both a connection pool and a transaction.
+type Queryer interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// CheckLimits verifies device limits using the repository's connection pool.
 func (r *Repository) CheckLimits(ctx context.Context, userID string, nodeID *string) error {
+	return CheckLimits(ctx, r.pool, userID, nodeID)
+}
+
+// CheckLimits verifies device limits through the supplied pool or transaction.
+func CheckLimits(ctx context.Context, db Queryer, userID string, nodeID *string) error {
 	// Global per-user limit.
-	userDevices, err := r.CountActiveByUser(ctx, userID)
+	var userDevices int64
+	err := db.QueryRow(ctx,
+		"SELECT COUNT(*) FROM devices WHERE user_id = $1 AND revoked_at IS NULL", userID,
+	).Scan(&userDevices)
 	if err != nil {
 		return err
 	}
@@ -32,7 +47,10 @@ func (r *Repository) CheckLimits(ctx context.Context, userID string, nodeID *str
 	}
 
 	// Per-node device limit.
-	nodeDevices, err := r.CountActiveByNode(ctx, *nodeID)
+	var nodeDevices int64
+	err = db.QueryRow(ctx,
+		"SELECT COUNT(*) FROM devices WHERE node_id = $1 AND revoked_at IS NULL", *nodeID,
+	).Scan(&nodeDevices)
 	if err != nil {
 		return err
 	}
@@ -41,12 +59,19 @@ func (r *Repository) CheckLimits(ctx context.Context, userID string, nodeID *str
 	}
 
 	// Per-node distinct user limit. Existing user devices on this node do not count again.
-	alreadyOnNode, err := r.UserHasDeviceOnNode(ctx, userID, *nodeID)
+	var alreadyOnNode bool
+	err = db.QueryRow(ctx,
+		"SELECT EXISTS(SELECT 1 FROM devices WHERE user_id = $1 AND node_id = $2 AND revoked_at IS NULL)",
+		userID, *nodeID,
+	).Scan(&alreadyOnNode)
 	if err != nil {
 		return err
 	}
 	if !alreadyOnNode {
-		nodeUsers, err := r.CountActiveUsersByNode(ctx, *nodeID)
+		var nodeUsers int64
+		err = db.QueryRow(ctx,
+			"SELECT COUNT(DISTINCT user_id) FROM devices WHERE node_id = $1 AND revoked_at IS NULL", *nodeID,
+		).Scan(&nodeUsers)
 		if err != nil {
 			return err
 		}

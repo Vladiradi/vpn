@@ -4,8 +4,8 @@ RUN apk add --no-cache tzdata
 
 WORKDIR /backup
 
-COPY run.sh /backup/run.sh
-RUN chmod +x /backup/run.sh
+COPY run.sh restore-verify.sh /backup/
+RUN chmod +x /backup/run.sh /backup/restore-verify.sh
 
 ENV BACKUP_DIR=/backups
 ENV RETAIN_COUNT=7

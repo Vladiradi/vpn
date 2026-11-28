@@ -20,14 +20,15 @@ func NewHandler(repo *Repository) *Handler {
 
 // CreateRequest represents a request to create an offering.
 type CreateRequest struct {
-	Name           string `json:"name"`
-	DurationMonths int    `json:"duration_months"`
-	PriceRubles    int    `json:"price_rubles"`
-	SpeedMbps      int    `json:"speed_mbps"`
-	CountryCode    string `json:"country_code"`
-	CountryName    string `json:"country_name"`
-	Region         string `json:"region,omitempty"`
-	IsAvailable    bool   `json:"is_available"`
+	Name              string `json:"name"`
+	DurationMonths    int    `json:"duration_months"`
+	PriceRubles       int    `json:"price_rubles"`
+	SpeedMbps         int    `json:"speed_mbps"`
+	TrafficLimitBytes *int64 `json:"traffic_limit_bytes,omitempty"`
+	CountryCode       string `json:"country_code"`
+	CountryName       string `json:"country_name"`
+	Region            string `json:"region,omitempty"`
+	IsAvailable       bool   `json:"is_available"`
 }
 
 // Create handles offering creation (admin only).
@@ -50,11 +51,15 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, "duration and price must be positive")
 		return
 	}
+	if req.TrafficLimitBytes != nil && *req.TrafficLimitBytes <= 0 {
+		respondError(w, http.StatusBadRequest, "traffic_limit_bytes must be positive")
+		return
+	}
 	if req.SpeedMbps <= 0 {
 		req.SpeedMbps = 100
 	}
 
-	offering, err := h.repo.Create(r.Context(), req.Name, req.DurationMonths, req.PriceRubles, req.SpeedMbps, req.CountryCode, req.CountryName, req.Region, req.IsAvailable)
+	offering, err := h.repo.Create(r.Context(), req.Name, req.DurationMonths, req.PriceRubles, req.SpeedMbps, req.TrafficLimitBytes, req.CountryCode, req.CountryName, req.Region, req.IsAvailable)
 	if err != nil {
 		log.Printf("create offering error: %v", err)
 		respondError(w, http.StatusInternalServerError, "failed to create offering")
@@ -136,13 +141,17 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, "duration and price must be positive")
 		return
 	}
+	if req.TrafficLimitBytes != nil && *req.TrafficLimitBytes <= 0 {
+		respondError(w, http.StatusBadRequest, "traffic_limit_bytes must be positive")
+		return
+	}
 
 	isActive, _ := strconv.ParseBool(r.URL.Query().Get("is_active"))
 	if r.URL.Query().Get("is_active") == "" {
 		isActive = true
 	}
 
-	offering, err := h.repo.Update(r.Context(), id, req.Name, req.DurationMonths, req.PriceRubles, req.SpeedMbps, req.CountryCode, req.CountryName, req.Region, isActive, req.IsAvailable)
+	offering, err := h.repo.Update(r.Context(), id, req.Name, req.DurationMonths, req.PriceRubles, req.SpeedMbps, req.TrafficLimitBytes, req.CountryCode, req.CountryName, req.Region, isActive, req.IsAvailable)
 	if err != nil {
 		if errors.Is(err, ErrOfferingNotFound) {
 			respondError(w, http.StatusNotFound, "offering not found")

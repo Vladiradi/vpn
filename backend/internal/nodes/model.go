@@ -16,10 +16,11 @@ type Node struct {
 	ID                string     `json:"id"`
 	Name              string     `json:"name"`
 	Hostname          string     `json:"hostname"`
+	CountryCode       string     `json:"country_code"`
 	PublicIP          *string    `json:"public_ip,omitempty"`
 	Status            Status     `json:"status"`
 	TokenHash         string     `json:"-"`
-	APIToken          string     `json:"api_token,omitempty"`
+	APIToken          string     `json:"-"`
 	RealityDest       *string    `json:"reality_dest,omitempty"`
 	RealityPrivateKey *string    `json:"-"`
 	RealityPublicKey  *string    `json:"reality_public_key,omitempty"`

@@ -47,7 +47,7 @@ export default function NodesPage() {
   const token = useAuthStore((s) => s.token);
   const qc = useQueryClient();
   const [isOpen, setIsOpen] = useState(false);
-  const [form, setForm] = useState({ name: "", hostname: "", public_ip: "" });
+  const [form, setForm] = useState({ name: "", hostname: "", country_code: "", public_ip: "" });
   const [enrollToken, setEnrollToken] = useState<string | null>(null);
   const [trafficNode, setTrafficNode] = useState<Node | null>(null);
 
@@ -55,41 +55,42 @@ export default function NodesPage() {
     if (!token) router.push("/login");
   }, [token, router]);
 
-  if (!token) return null;
-
   const { data, isLoading } = useQuery({
     queryKey: ["nodes", token],
-    queryFn: () => listNodes(token),
+    queryFn: () => listNodes(token!),
     enabled: !!token,
   });
 
   const trafficQuery = useQuery<NodeTraffic>({
     queryKey: ["node-traffic", trafficNode?.id, token],
-    queryFn: () => getNodeTraffic(token, trafficNode!.id),
+    queryFn: () => getNodeTraffic(token!, trafficNode!.id),
     enabled: !!token && !!trafficNode,
   });
 
   const create = useMutation({
     mutationFn: () =>
-      createNode(token, {
+      createNode(token!, {
         name: form.name,
         hostname: form.hostname,
+        country_code: form.country_code,
         public_ip: form.public_ip || undefined,
       }),
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ["nodes", token] });
       setEnrollToken(res.enroll_token);
-      setForm({ name: "", hostname: "", public_ip: "" });
+      setForm({ name: "", hostname: "", country_code: "", public_ip: "" });
       toast.success("Нода создана");
     },
     onError: (err: Error) => toast.error(err.message),
   });
 
   const remove = useMutation({
-    mutationFn: (id: string) => deleteNode(token, id),
+    mutationFn: (id: string) => deleteNode(token!, id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["nodes", token] }),
     onError: (err: Error) => toast.error(err.message),
   });
+
+  if (!token) return null;
 
   return (
     <div className="flex flex-1 flex-col">
@@ -112,6 +113,15 @@ export default function NodesPage() {
                   <div className="space-y-2">
                     <Label>Hostname</Label>
                     <Input value={form.hostname} onChange={(e) => setForm({ ...form, hostname: e.target.value })} />
+                  </div>
+                  <div className="space-y-2">
+                    <Label>Страна (ISO 3166-1 alpha-2)</Label>
+                    <Input
+                      value={form.country_code}
+                      placeholder="FI"
+                      maxLength={2}
+                      onChange={(e) => setForm({ ...form, country_code: e.target.value.toUpperCase() })}
+                    />
                   </div>
                   <div className="space-y-2">
                     <Label>Публичный IP</Label>
@@ -137,6 +147,7 @@ export default function NodesPage() {
                   <TableRow>
                     <TableHead>Название</TableHead>
                     <TableHead>Hostname</TableHead>
+                    <TableHead>Страна</TableHead>
                     <TableHead>IP</TableHead>
                     <TableHead>Статус</TableHead>
                     <TableHead>Public key</TableHead>
@@ -147,13 +158,14 @@ export default function NodesPage() {
                 <TableBody>
                   {isLoading ? (
                     <TableRow>
-                      <TableCell colSpan={7}>Загрузка...</TableCell>
+                      <TableCell colSpan={8}>Загрузка...</TableCell>
                     </TableRow>
                   ) : (
                     data?.nodes.map((node) => (
                       <TableRow key={node.id}>
                         <TableCell>{node.name}</TableCell>
                         <TableCell>{node.hostname}</TableCell>
+                        <TableCell>{node.country_code}</TableCell>
                         <TableCell>{node.public_ip || "—"}</TableCell>
                         <TableCell>{node.status}</TableCell>
                         <TableCell className="font-mono text-xs max-w-[200px] truncate">

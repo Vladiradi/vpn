@@ -3,6 +3,8 @@ package xray
 
 import (
 	"fmt"
+
+	"github.com/google/uuid"
 )
 
 // Client represents a VLESS client entry.
@@ -55,11 +57,11 @@ func (b *ConfigBuilder) Build() (map[string]any, error) {
 		})
 	}
 	if len(clients) == 0 {
-		// XRay requires at least one client; use a placeholder that will be
-		// rejected by the client but keeps the config valid until devices are added.
+		// Keep the config valid without installing a publicly known UUID.
 		clients = append(clients, map[string]any{
-			"id":   "00000000-0000-0000-0000-000000000000",
-			"flow": "xtls-rprx-vision",
+			"id":    uuid.NewString(),
+			"email": "unassigned-placeholder",
+			"flow":  "xtls-rprx-vision",
 		})
 	}
 
@@ -150,5 +152,5 @@ func (b *ConfigBuilder) decoyAddress() string {
 	if b.Node.DecoyHost != "" {
 		return fmt.Sprintf("%s:80", b.Node.DecoyHost)
 	}
-	return "127.0.0.1:8080"
+	return "127.0.0.1:80"
 }

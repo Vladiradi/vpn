@@ -108,9 +108,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	h.hub.Register(agent)
 
-	// Start goroutines for reading and writing.
+	// Start goroutines for reading and writing before pushing the initial config.
 	go h.writePump(agent)
 	go h.readPump(agent, node.ID)
+
+	if err := h.hub.PushConfig(r.Context(), node.ID); err != nil {
+		log.Printf("push initial config to node %s failed: %v", node.ID, err)
+	}
 }
 
 func (h *Handler) readPump(agent *Agent, nodeID string) {
@@ -169,12 +173,16 @@ func (h *Handler) handleStats(nodeID string, payload map[string]any) error {
 		if err := json.Unmarshal(raw, &ds); err != nil {
 			continue
 		}
-		if ds.UUID == "" {
+		if ds.UUID == "" || ds.Uplink < 0 || ds.Downlink < 0 {
 			continue
 		}
 
 		device, err := h.deviceRepo.GetByUUID(ctx, ds.UUID)
 		if err != nil {
+			continue
+		}
+		if device.NodeID == nil || *device.NodeID != nodeID {
+			log.Printf("ignored stats for device %s from wrong node %s", device.ID, nodeID)
 			continue
 		}
 

@@ -202,6 +202,22 @@ func (r *Repository) GetByID(ctx context.Context, id string) (*User, error) {
 	return user, nil
 }
 
+// GetAuthIdentity returns current identity fields for request authorization.
+func (r *Repository) GetAuthIdentity(ctx context.Context, id string) (string, string, string, error) {
+	var email, role, status string
+	err := r.pool.QueryRow(ctx,
+		"SELECT email, role, status FROM users WHERE id = $1 AND status != $2",
+		id, StatusDeleted,
+	).Scan(&email, &role, &status)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", "", "", ErrUserNotFound
+		}
+		return "", "", "", fmt.Errorf("select auth identity: %w", err)
+	}
+	return email, role, status, nil
+}
+
 // Update modifies email and role for an existing user.
 func (r *Repository) Update(ctx context.Context, id, email string, role Role) (*User, error) {
 	query := `

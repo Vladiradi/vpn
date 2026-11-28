@@ -289,30 +289,14 @@ func (h *Handler) AdminActivate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) activateAndProvision(ctx context.Context, sub *Subscription, offering *offerings.Offering) (*Subscription, error) {
-	// Find an available node for the offering country (MVP — only Germany is available).
+	// Find an online node in the country selected by the offering.
 	node, err := h.nodeRepo.FindByCountry(ctx, offering.CountryCode)
 	if err != nil {
 		return nil, err
 	}
 
-	// Enforce device/user limits before activating the subscription.
-	if err := h.deviceRepo.CheckLimits(ctx, sub.UserID, &node.ID); err != nil {
-		return nil, err
-	}
-
-	activated, err := h.repo.Activate(ctx, sub.ID, offering.DurationMonths)
+	activated, err := h.repo.ActivateWithDevice(ctx, sub.ID, sub.UserID, node.ID, offering.CountryName, offering.DurationMonths)
 	if err != nil {
-		return nil, err
-	}
-
-	// Create a device linked to the subscription.
-	device, err := h.deviceRepo.Create(ctx, sub.UserID, offering.CountryName, "vless", &node.ID)
-	if err != nil {
-		return nil, err
-	}
-
-	// Link device to subscription.
-	if err := h.deviceRepo.LinkToSubscription(ctx, device.ID, sub.ID); err != nil {
 		return nil, err
 	}
 

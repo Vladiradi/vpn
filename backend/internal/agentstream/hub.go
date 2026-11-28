@@ -80,7 +80,9 @@ func (h *Hub) Get(nodeID string) (*Agent, bool) {
 
 // SendConfig pushes a full XRay config message to a specific agent.
 func (h *Hub) SendConfig(nodeID string, cfg nodes.Node) bool {
-	return h.sendConfig(nodeID, cfg, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return h.sendConfig(ctx, nodeID, cfg, nil) == nil
 }
 
 // PushConfig loads a node and its devices from storage, builds the XRay config,
@@ -95,30 +97,32 @@ func (h *Hub) PushConfig(ctx context.Context, nodeID string) error {
 		return fmt.Errorf("load node: %w", err)
 	}
 
-	if !h.sendConfig(nodeID, *node, nil) {
-		return fmt.Errorf("agent not connected")
-	}
-	return nil
+	return h.sendConfig(ctx, nodeID, *node, nil)
 }
 
-func (h *Hub) sendConfig(nodeID string, node nodes.Node, clients []xray.Client) bool {
-	if clients == nil && h.deviceRepo != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
+func (h *Hub) sendConfig(ctx context.Context, nodeID string, node nodes.Node, clients []xray.Client) error {
+	if clients == nil {
+		if h.deviceRepo == nil {
+			return fmt.Errorf("device repository not configured")
+		}
 		devs, err := h.deviceRepo.ListByNode(ctx, nodeID)
-		if err == nil {
-			clients = make([]xray.Client, 0, len(devs))
-			for _, d := range devs {
-				clients = append(clients, xray.Client{ID: d.UUID})
-			}
+		if err != nil {
+			return fmt.Errorf("load node devices: %w", err)
+		}
+		clients = make([]xray.Client, 0, len(devs))
+		for _, d := range devs {
+			clients = append(clients, xray.Client{ID: d.UUID})
 		}
 	}
 
 	xrayCfg, err := xray.NewConfigBuilder(toXrayNodeConfig(node), clients).Build()
 	if err != nil {
-		return false
+		return fmt.Errorf("build XRay config: %w", err)
 	}
-	return h.sendConfigPayload(nodeID, xrayCfg)
+	if !h.sendConfigPayload(nodeID, xrayCfg) {
+		return fmt.Errorf("agent not connected or config queue is full")
+	}
+	return nil
 }
 
 func toXrayNodeConfig(n nodes.Node) xray.NodeConfig {

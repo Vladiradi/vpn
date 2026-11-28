@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useAuthStore } from "@/lib/store";
+import { logout } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 
 const links = [
@@ -15,7 +16,13 @@ const links = [
 export function Nav() {
   const pathname = usePathname();
   const router = useRouter();
-  const { user, clearAuth } = useAuthStore();
+  const { user, refreshToken, clearAuth } = useAuthStore();
+  const handleLogout = () => {
+    void logout(refreshToken).finally(() => {
+      clearAuth();
+      router.push("/login");
+    });
+  };
 
   return (
     <header className="border-b bg-white dark:bg-zinc-900">
@@ -36,7 +43,7 @@ export function Nav() {
         </nav>
         <div className="flex items-center gap-4">
           <span className="text-sm text-muted-foreground hidden sm:inline">{user?.email}</span>
-          <Button variant="outline" size="sm" onClick={() => { clearAuth(); router.push("/login"); }}>
+          <Button variant="outline" size="sm" onClick={handleLogout}>
             Выйти
           </Button>
         </div>

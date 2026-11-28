@@ -9,8 +9,8 @@
 #   - log-server: central syslog + logrotate (logs are NOT stored in Postgres or Docker json-file)
 #   - backup:    pg_dump to local named volume, no S3
 #
-# In production expose only Nginx Proxy Manager ports (80, 443, 81).
-# Port 8080 for panel-api is exposed only for local development/testing.
+# In production expose only Nginx Proxy Manager ports 80 and 443 publicly.
+# NPM administration (81), PostgreSQL, Redis and panel-api bind to 127.0.0.1.
 
 # Docker logging driver works at the Docker Engine level (before the Compose
 # network is up), so it cannot resolve the "log-server" service name.
@@ -43,9 +43,9 @@ services:
       - backups:/backups
     environment:
       PGHOST: "postgres"
-      PGUSER: "vpn"
-      PGPASSWORD: "vpn"
-      PGDATABASE: "vpn"
+      PGUSER: "${POSTGRES_USER:?set POSTGRES_USER}"
+      PGPASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"
+      PGDATABASE: "${POSTGRES_DB:-vpn}"
       RETAIN_COUNT: "7"
       SCHEDULE: "0 3 * * *"
     logging: *syslog-logging
@@ -59,16 +59,16 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: vpn
-      POSTGRES_PASSWORD: vpn
-      POSTGRES_DB: vpn
+      POSTGRES_USER: "${POSTGRES_USER:?set POSTGRES_USER}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"
+      POSTGRES_DB: "${POSTGRES_DB:-vpn}"
     volumes:
       - pgdata:/var/lib/postgresql/data
     ports:
       - "127.0.0.1:5432:5432"
     logging: *syslog-logging
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U vpn -d vpn"]
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -96,13 +96,14 @@ services:
       - "127.0.0.1:8080:8080"
     environment:
       API_MODE: panel
+      APP_ENV: "${APP_ENV:-development}"
       PORT: "8080"
-      DATABASE_URL: "postgres://vpn:vpn@postgres:5432/vpn?sslmode=disable"
+      DATABASE_URL: "${DATABASE_URL:?set DATABASE_URL}"
       REDIS_URL: "redis://redis:6379"
       LOG_LEVEL: "info"
-      JWT_SECRET: "dev-secret-change-in-production"
-      PAYMENT_PROVIDER: "stub"
-      PLATEGA_API_KEY: ""
+      JWT_SECRET: "${JWT_SECRET:?set JWT_SECRET}"
+      PAYMENT_PROVIDER: "${PAYMENT_PROVIDER:-stub}"
+      PLATEGA_API_KEY: "${PLATEGA_API_KEY:-}"
       PLATEGA_ENDPOINT: "https://api.platega.io/v1"
     logging: *syslog-logging
     depends_on:
@@ -122,7 +123,7 @@ services:
       context: ../frontend/user
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: http://panel-api:8080
+        API_INTERNAL_URL: http://panel-api:8080
     ports:
       - "127.0.0.1:3001:3000"
     logging: *syslog-logging
@@ -138,7 +139,7 @@ services:
       context: ../frontend/admin
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: http://panel-api:8080
+        API_INTERNAL_URL: http://panel-api:8080
     ports:
       - "127.0.0.1:3000:3000"
     logging: *syslog-logging
@@ -151,9 +152,9 @@ services:
   npm:
     image: jc21/nginx-proxy-manager:latest
     ports:
-      - "80:80"
-      - "443:443"
-      - "81:81"
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+      - "127.0.0.1:81:81"
     volumes:
       - npm_data:/data
       - npm_letsencrypt:/etc/letsencrypt

@@ -35,9 +35,12 @@ npm run dev
 ## Переменные окружения
 
 ```env
-NEXT_PUBLIC_API_URL=http://localhost:8080
+# Браузер использует same-origin URL; внутренний Docker hostname здесь не указывается.
+NEXT_PUBLIC_API_URL=
+# Next.js rewrite на backend при локальной разработке.
+API_INTERNAL_URL=http://localhost:8080
 NEXT_PUBLIC_GOOGLE_CLIENT_ID=
 NEXT_PUBLIC_TELEGRAM_BOT_USERNAME=
 ```
 
-При локальной разработке Next.js проксирует запросы с `/api/*` на `NEXT_PUBLIC_API_URL`.
+Next.js проксирует `/api/*` на `API_INTERNAL_URL`. В Docker это `http://panel-api:8080`, а браузер обращается к тому же публичному домену frontend. User UI дополнительно проксирует `/sub/*`.

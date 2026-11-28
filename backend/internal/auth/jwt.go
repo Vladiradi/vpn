@@ -9,15 +9,20 @@ import (
 )
 
 const (
-	accessTokenTTL  = 15 * time.Minute
-	refreshTokenTTL = 7 * 24 * time.Hour
+	accessTokenTTL   = 15 * time.Minute
+	refreshTokenTTL  = 7 * 24 * time.Hour
+	tokenIssuer      = "vpn-panel"
+	tokenAudience    = "vpn-panel"
+	TokenTypeAccess  = "access"
+	TokenTypeRefresh = "refresh"
 )
 
 // Claims represents JWT claims for a user.
 type Claims struct {
-	UserID string `json:"user_id"`
-	Email  string `json:"email"`
-	Role   string `json:"role"`
+	UserID    string `json:"user_id"`
+	Email     string `json:"email"`
+	Role      string `json:"role"`
+	TokenType string `json:"token_type"`
 	jwt.RegisteredClaims
 }
 
@@ -40,12 +45,12 @@ func NewTokenService(secret string) *TokenService {
 
 // GenerateTokenPair creates access and refresh tokens for a user.
 func (s *TokenService) GenerateTokenPair(userID, email, role string) (*TokenPair, error) {
-	accessToken, err := s.generateToken(userID, email, role, accessTokenTTL)
+	accessToken, err := s.generateToken(userID, email, role, TokenTypeAccess, accessTokenTTL)
 	if err != nil {
 		return nil, fmt.Errorf("generate access token: %w", err)
 	}
 
-	refreshToken, err := s.generateToken(userID, email, role, refreshTokenTTL)
+	refreshToken, err := s.generateToken(userID, email, role, TokenTypeRefresh, refreshTokenTTL)
 	if err != nil {
 		return nil, fmt.Errorf("generate refresh token: %w", err)
 	}
@@ -57,20 +62,24 @@ func (s *TokenService) GenerateTokenPair(userID, email, role string) (*TokenPair
 	}, nil
 }
 
-func (s *TokenService) generateToken(userID, email, role string, ttl time.Duration) (string, error) {
+func (s *TokenService) generateToken(userID, email, role, tokenType string, ttl time.Duration) (string, error) {
 	jti, err := uuid.NewRandom()
 	if err != nil {
 		return "", fmt.Errorf("generate jti: %w", err)
 	}
 
+	now := time.Now().UTC()
 	claims := Claims{
-		UserID: userID,
-		Email:  email,
-		Role:   role,
+		UserID:    userID,
+		Email:     email,
+		Role:      role,
+		TokenType: tokenType,
 		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    tokenIssuer,
+			Audience:  jwt.ClaimStrings{tokenAudience},
 			Subject:   userID,
-			ExpiresAt: jwt.NewNumericDate(time.Now().UTC().Add(ttl)),
-			IssuedAt:  jwt.NewNumericDate(time.Now().UTC()),
+			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
+			IssuedAt:  jwt.NewNumericDate(now),
 			ID:        jti.String(),
 		},
 	}
@@ -79,20 +88,30 @@ func (s *TokenService) generateToken(userID, email, role string, ttl time.Durati
 	return token.SignedString(s.secret)
 }
 
-// ValidateToken parses and validates a JWT token.
+// ValidateToken parses and validates an access token.
 func (s *TokenService) ValidateToken(tokenString string) (*Claims, error) {
+	return s.validateToken(tokenString, TokenTypeAccess)
+}
+
+// ValidateRefreshToken parses and validates a refresh token.
+func (s *TokenService) ValidateRefreshToken(tokenString string) (*Claims, error) {
+	return s.validateToken(tokenString, TokenTypeRefresh)
+}
+
+func (s *TokenService) validateToken(tokenString, expectedType string) (*Claims, error) {
 	token, err := jwt.ParseWithClaims(tokenString, &Claims{}, func(token *jwt.Token) (any, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-		}
 		return s.secret, nil
-	})
+	},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithIssuer(tokenIssuer),
+		jwt.WithAudience(tokenAudience),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("parse token: %w", err)
 	}
 
 	claims, ok := token.Claims.(*Claims)
-	if !ok || !token.Valid {
+	if !ok || !token.Valid || claims.TokenType != expectedType {
 		return nil, fmt.Errorf("invalid token")
 	}
 

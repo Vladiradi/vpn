@@ -1,0 +1,40 @@
+- generic [active] [ref=e1]:
+  - alert [ref=e16]: Пользователи
+  - generic [ref=e17]:
+    - banner [ref=e18]:
+      - generic [ref=e19]:
+        - navigation [ref=e20]:
+          - generic [ref=e21]: VPN Admin
+          - link "Пользователи" [ref=e22] [cursor=pointer]:
+            - /url: /users
+          - link "Подписки" [ref=e23] [cursor=pointer]:
+            - /url: /subscriptions
+          - link "Ноды" [ref=e24] [cursor=pointer]:
+            - /url: /nodes
+          - link "Тарифы" [ref=e25] [cursor=pointer]:
+            - /url: /offerings
+        - generic [ref=e26]:
+          - generic [ref=e27]: admin.step0@example.com
+          - button "Выйти" [ref=e28]
+    - main [ref=e29]:
+      - generic [ref=e30]:
+        - generic [ref=e31]:
+          - heading "Пользователи" [level=1] [ref=e32]
+          - button "Добавить" [ref=e33]
+        - table [ref=e37]:
+          - rowgroup [ref=e38]:
+            - row [ref=e39]:
+              - columnheader "Email" [ref=e40]
+              - columnheader "Роль" [ref=e41]
+              - columnheader "Статус" [ref=e42]
+              - columnheader "Создан" [ref=e43]
+              - columnheader "Действия" [ref=e44]
+          - rowgroup [ref=e45]:
+            - row [ref=e46]:
+              - cell "admin.step0@example.com" [ref=e47]
+              - cell "admin" [ref=e48]
+              - cell "active" [ref=e49]
+              - cell "11/28/2026" [ref=e50]
+              - cell [ref=e51]:
+                - button "Заблокировать" [ref=e52]
+  - region "Notifications alt+T"

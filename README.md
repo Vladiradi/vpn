@@ -17,6 +17,8 @@ VPN-сервис с обфускацией трафика.
 ```bash
 # Запуск backend + БД + Redis
 cd deploy
+cp .env.example .env
+# Замените секреты в .env перед запуском.
 docker compose -f docker-compose.control.yml up -d
 
 # Проверка здоровья

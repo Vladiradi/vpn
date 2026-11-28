@@ -1,3 +1,5 @@
+import { useAuthStore } from "./store";
+
 export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "";
 
 export interface TokenPair {
@@ -27,6 +29,7 @@ export interface Offering {
   duration_months: number;
   price_rubles: number;
   speed_mbps: number;
+  traffic_limit_bytes?: number;
   country_code: string;
   country_name: string;
   region?: string;
@@ -64,9 +67,9 @@ export interface Node {
   id: string;
   name: string;
   hostname: string;
+  country_code: string;
   public_ip?: string;
   status: string;
-  api_token?: string;
   reality_dest?: string;
   reality_public_key?: string;
   reality_short_ids?: string[];
@@ -92,22 +95,57 @@ export interface NodeTraffic {
   total_mb: number;
 }
 
+let refreshPromise: Promise<string | null> | null = null;
+
+async function refreshAccessToken(): Promise<string | null> {
+  if (refreshPromise) return refreshPromise;
+  const state = useAuthStore.getState();
+  const user = state.user;
+  if (!state.refreshToken || !user) {
+    state.clearAuth();
+    return null;
+  }
+
+  refreshPromise = (async () => {
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/v1/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: state.refreshToken }),
+      });
+      if (!res.ok) throw new Error("refresh failed");
+      const tokens = (await res.json()) as TokenPair;
+      state.setAuth(tokens, user);
+      return tokens.access_token;
+    } catch {
+      state.clearAuth();
+      return null;
+    } finally {
+      refreshPromise = null;
+    }
+  })();
+  return refreshPromise;
+}
+
 async function request<T>(
   path: string,
   options: RequestInit = {},
   token?: string
 ): Promise<T> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    ...(options.headers as Record<string, string>),
+  const send = (bearer?: string) => {
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      ...(options.headers as Record<string, string>),
+    };
+    if (bearer) headers["Authorization"] = `Bearer ${bearer}`;
+    return fetch(`${API_BASE_URL}${path}`, { ...options, headers });
   };
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
+
+  let res = await send(token);
+  if (res.status === 401 && token && path !== "/api/v1/auth/refresh") {
+    const refreshedToken = await refreshAccessToken();
+    if (refreshedToken) res = await send(refreshedToken);
   }
-  const res = await fetch(`${API_BASE_URL}${path}`, {
-    ...options,
-    headers,
-  });
   if (!res.ok) {
     let message = res.statusText;
     try {
@@ -122,6 +160,14 @@ async function request<T>(
     return undefined as T;
   }
   return res.json() as Promise<T>;
+}
+
+export function logout(refreshToken: string | null) {
+  if (!refreshToken) return Promise.resolve();
+  return request<void>("/api/v1/auth/logout", {
+    method: "POST",
+    body: JSON.stringify({ refresh_token: refreshToken }),
+  });
 }
 
 export function login(email: string, password: string) {
@@ -176,7 +222,7 @@ export function listNodes(token: string) {
   return request<{ nodes: Node[] }>("/api/v1/nodes", {}, token);
 }
 
-export function createNode(token: string, payload: { name: string; hostname: string; public_ip?: string }) {
+export function createNode(token: string, payload: { name: string; hostname: string; country_code: string; public_ip?: string }) {
   return request<{ node: Node; enroll_token: string }>("/api/v1/nodes", {
     method: "POST",
     body: JSON.stringify(payload),
@@ -194,6 +240,7 @@ export function getNodeTraffic(token: string, id: string) {
 }
 
 export function updateNodeConfig(token: string, id: string, payload: {
+  country_code?: string;
   reality_dest?: string;
   reality_public_key?: string;
   reality_short_ids?: string[];

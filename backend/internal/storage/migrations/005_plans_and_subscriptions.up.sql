@@ -14,10 +14,11 @@ CREATE TABLE IF NOT EXISTS offerings (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Subscriptions linked to offerings
-DROP TABLE IF EXISTS subscriptions;
+-- Preserve subscriptions created by the initial schema instead of deleting them.
+ALTER TABLE subscriptions RENAME TO legacy_subscriptions;
+ALTER INDEX idx_subscriptions_user_id RENAME TO idx_legacy_subscriptions_user_id;
 
-CREATE TABLE IF NOT EXISTS subscriptions (
+CREATE TABLE subscriptions (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     offering_id UUID NOT NULL REFERENCES offerings(id) ON DELETE RESTRICT,

@@ -34,25 +34,13 @@ type CreateRequest struct {
 	NodeID *string `json:"node_id,omitempty"`
 }
 
-// CreateForMe handles a user creating their own device.
+// CreateForMe rejects self-provisioning; devices are created by subscription activation.
 func (h *Handler) CreateForMe(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-
-	claims, ok := middleware.UserFromContext(r.Context())
-	if !ok {
-		respondError(w, http.StatusUnauthorized, "unauthorized")
-		return
-	}
-
-	device, err := h.create(w, r.Context(), claims.UserID, r)
-	if err != nil {
-		return
-	}
-
-	respondJSON(w, http.StatusCreated, device)
+	respondError(w, http.StatusForbidden, "an active subscription is required; activate a subscription to create a device")
 }
 
 // CreateForUser handles an admin creating a device for a specific user.

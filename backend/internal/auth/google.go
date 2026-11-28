@@ -29,11 +29,15 @@ func VerifyGoogleIDToken(ctx context.Context, clientID, idToken string) (*Google
 	}
 
 	var claims struct {
-		Email string `json:"email"`
-		Name  string `json:"name"`
+		Email         string `json:"email"`
+		EmailVerified bool   `json:"email_verified"`
+		Name          string `json:"name"`
 	}
 	if err := token.Claims(&claims); err != nil {
 		return nil, fmt.Errorf("parse claims: %w", err)
+	}
+	if claims.Email == "" || !claims.EmailVerified {
+		return nil, fmt.Errorf("google email is missing or not verified")
 	}
 
 	return &GoogleUser{

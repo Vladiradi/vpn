@@ -28,13 +28,15 @@ func NewHandler(repo *Repository, pusher ConfigPusher) *Handler {
 
 // CreateRequest represents a request to create a node.
 type CreateRequest struct {
-	Name     string  `json:"name"`
-	Hostname string  `json:"hostname"`
-	PublicIP *string `json:"public_ip,omitempty"`
+	Name        string  `json:"name"`
+	Hostname    string  `json:"hostname"`
+	CountryCode string  `json:"country_code"`
+	PublicIP    *string `json:"public_ip,omitempty"`
 }
 
-// UpdateConfigRequest represents a request to update node XRay/REALITY settings.
+// UpdateConfigRequest represents a request to update node settings.
 type UpdateConfigRequest struct {
+	CountryCode      *string  `json:"country_code,omitempty"`
 	RealityDest      *string  `json:"reality_dest,omitempty"`
 	RealityPublicKey *string  `json:"reality_public_key,omitempty"`
 	RealityShortIDs  []string `json:"reality_short_ids,omitempty"`
@@ -58,8 +60,13 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, "name and hostname required")
 		return
 	}
+	countryCode, ok := normalizeCountryCode(req.CountryCode)
+	if !ok {
+		respondError(w, http.StatusBadRequest, "country_code must contain exactly two letters")
+		return
+	}
 
-	node, enrollToken, err := h.repo.Create(r.Context(), req.Name, req.Hostname, req.PublicIP)
+	node, enrollToken, err := h.repo.Create(r.Context(), req.Name, req.Hostname, countryCode, req.PublicIP)
 	if err != nil {
 		log.Printf("create node error: %v", err)
 		respondError(w, http.StatusInternalServerError, "failed to create node")
@@ -142,7 +149,7 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
-// UpdateConfig handles updating XRay/REALITY settings for a node (admin only).
+// UpdateConfig handles updating editable settings for a node (admin only).
 func (h *Handler) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPut && r.Method != http.MethodPatch {
 		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -159,6 +166,14 @@ func (h *Handler) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		respondError(w, http.StatusBadRequest, "invalid request body")
 		return
+	}
+	if req.CountryCode != nil {
+		countryCode, ok := normalizeCountryCode(*req.CountryCode)
+		if !ok {
+			respondError(w, http.StatusBadRequest, "country_code must contain exactly two letters")
+			return
+		}
+		req.CountryCode = &countryCode
 	}
 
 	ctx := r.Context()
@@ -201,6 +216,11 @@ func (h *Handler) UpdateConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func mergeNodeConfig(node *Node, req UpdateConfigRequest) NodeConfigUpdate {
+	countryCode := node.CountryCode
+	if req.CountryCode != nil {
+		countryCode = *req.CountryCode
+	}
+
 	dest := req.RealityDest
 	if dest == nil || *dest == "" {
 		dest = node.RealityDest
@@ -217,15 +237,8 @@ func mergeNodeConfig(node *Node, req UpdateConfigRequest) NodeConfigUpdate {
 	}
 
 	var privateKey, publicKey *string
-	if req.RealityPublicKey != nil && *req.RealityPublicKey != "" {
-		// If public key is explicitly supplied, generate a matching private key.
-		// In normal flow the backend generates both and only public key is exposed.
-		pk, pub, err := xray.GenerateRealityKeypair()
-		if err == nil {
-			privateKey = &pk
-			publicKey = &pub
-		}
-	} else if node.RealityPrivateKey == nil || *node.RealityPrivateKey == "" {
+	if node.RealityPrivateKey == nil || *node.RealityPrivateKey == "" {
+		// A public key alone cannot select a REALITY keypair; generate both atomically.
 		pk, pub, err := xray.GenerateRealityKeypair()
 		if err == nil {
 			privateKey = &pk
@@ -243,6 +256,7 @@ func mergeNodeConfig(node *Node, req UpdateConfigRequest) NodeConfigUpdate {
 	}
 
 	return NodeConfigUpdate{
+		CountryCode:       countryCode,
 		RealityDest:       dest,
 		RealityPrivateKey: privateKey,
 		RealityPublicKey:  publicKey,

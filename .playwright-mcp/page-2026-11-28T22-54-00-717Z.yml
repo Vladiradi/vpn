@@ -1,0 +1,15 @@
+- generic [active] [ref=e1]:
+  - generic [ref=e3]:
+    - generic [ref=e4]:
+      - generic [ref=e5]: VPN Admin
+      - generic [ref=e6]: Вход в панель управления
+    - generic [ref=e8]:
+      - generic [ref=e9]:
+        - generic [ref=e10]: Email
+        - textbox "Email" [ref=e11]
+      - generic [ref=e12]:
+        - generic [ref=e13]: Пароль
+        - textbox "Пароль" [ref=e14]
+      - button "Войти" [ref=e15]
+  - alert [ref=e16]
+  - region "Notifications alt+T"

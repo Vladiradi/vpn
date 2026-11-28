@@ -1,5 +1,5 @@
 #!/bin/sh
-set -e
+set -eu
 
 BACKUP_DIR="${BACKUP_DIR:-/backups}"
 RETAIN_COUNT="${RETAIN_COUNT:-7}"
@@ -7,16 +7,44 @@ PGHOST="${PGHOST:-postgres}"
 PGUSER="${PGUSER:-vpn}"
 PGDATABASE="${PGDATABASE:-vpn}"
 
+case "$RETAIN_COUNT" in
+  ''|*[!0-9]*)
+    echo "RETAIN_COUNT must be a positive integer" >&2
+    exit 2
+    ;;
+esac
+if [ "$RETAIN_COUNT" -lt 1 ]; then
+  echo "RETAIN_COUNT must be a positive integer" >&2
+  exit 2
+fi
+
+umask 077
 mkdir -p "$BACKUP_DIR"
 
 run_backup() {
   TIMESTAMP=$(date +%Y%m%d_%H%M%S)
   FILE="$BACKUP_DIR/vpn_${TIMESTAMP}.sql.gz"
+  TEMP_SQL=$(mktemp "$BACKUP_DIR/.vpn_${TIMESTAMP}.XXXXXX")
+  TEMP_GZ="${TEMP_SQL}.gz"
+
+  trap 'rm -f "$TEMP_SQL" "$TEMP_GZ"' EXIT
+  trap 'exit 1' HUP INT TERM
+
+  if [ -e "$FILE" ]; then
+    echo "Backup already exists: $FILE" >&2
+    exit 1
+  fi
 
   echo "[$(date -Iseconds)] Starting backup: $FILE"
-  pg_dump -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" --clean --if-exists | gzip > "$FILE"
+  # Keep pg_dump out of a pipeline so its failure cannot be hidden by gzip.
+  pg_dump -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" --clean --if-exists --file="$TEMP_SQL"
+  gzip -c "$TEMP_SQL" > "$TEMP_GZ"
+  gzip -t "$TEMP_GZ"
+  mv "$TEMP_GZ" "$FILE"
+  rm -f "$TEMP_SQL"
+  trap - EXIT HUP INT TERM
 
-  # Rotate: keep only the newest $RETAIN_COUNT backups.
+  # Rotate only after the new backup has been written and verified.
   ls -1t "$BACKUP_DIR"/vpn_*.sql.gz | tail -n +$((RETAIN_COUNT + 1)) | while read -r old; do
     echo "[$(date -Iseconds)] Removing old backup: $old"
     rm -f "$old"

@@ -23,11 +23,11 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 }
 
 // Create inserts a new offering.
-func (r *Repository) Create(ctx context.Context, name string, durationMonths, priceRubles, speedMbps int, countryCode, countryName, region string, isAvailable bool) (*Offering, error) {
+func (r *Repository) Create(ctx context.Context, name string, durationMonths, priceRubles, speedMbps int, trafficLimitBytes *int64, countryCode, countryName, region string, isAvailable bool) (*Offering, error) {
 	query := `
-		INSERT INTO offerings (name, duration_months, price_rubles, speed_mbps, country_code, country_name, region, is_available)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		RETURNING id, name, duration_months, price_rubles, speed_mbps, country_code, country_name, region, is_active, is_available, created_at, updated_at
+		INSERT INTO offerings (name, duration_months, price_rubles, speed_mbps, traffic_limit_bytes, country_code, country_name, region, is_available)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		RETURNING id, name, duration_months, price_rubles, speed_mbps, traffic_limit_bytes, country_code, country_name, region, is_active, is_available, created_at, updated_at
 	`
 
 	var offering Offering
@@ -36,8 +36,8 @@ func (r *Repository) Create(ctx context.Context, name string, durationMonths, pr
 		regionPtr = &region
 	}
 
-	err := r.pool.QueryRow(ctx, query, name, durationMonths, priceRubles, speedMbps, countryCode, countryName, regionPtr, isAvailable).Scan(
-		&offering.ID, &offering.Name, &offering.DurationMonths, &offering.PriceRubles, &offering.SpeedMbps,
+	err := r.pool.QueryRow(ctx, query, name, durationMonths, priceRubles, speedMbps, trafficLimitBytes, countryCode, countryName, regionPtr, isAvailable).Scan(
+		&offering.ID, &offering.Name, &offering.DurationMonths, &offering.PriceRubles, &offering.SpeedMbps, &offering.TrafficLimitBytes,
 		&offering.CountryCode, &offering.CountryName, &regionPtr,
 		&offering.IsActive, &offering.IsAvailable, &offering.CreatedAt, &offering.UpdatedAt,
 	)
@@ -51,7 +51,7 @@ func (r *Repository) Create(ctx context.Context, name string, durationMonths, pr
 // GetByID returns an offering by ID.
 func (r *Repository) GetByID(ctx context.Context, id string) (*Offering, error) {
 	query := `
-		SELECT id, name, duration_months, price_rubles, speed_mbps, country_code, country_name, region, is_active, is_available, created_at, updated_at
+		SELECT id, name, duration_months, price_rubles, speed_mbps, traffic_limit_bytes, country_code, country_name, region, is_active, is_available, created_at, updated_at
 		FROM offerings
 		WHERE id = $1
 	`
@@ -69,7 +69,7 @@ func (r *Repository) GetByID(ctx context.Context, id string) (*Offering, error) 
 // GetDefault returns the first active available offering (MVP — Германия).
 func (r *Repository) GetDefault(ctx context.Context) (*Offering, error) {
 	query := `
-		SELECT id, name, duration_months, price_rubles, speed_mbps, country_code, country_name, region, is_active, is_available, created_at, updated_at
+		SELECT id, name, duration_months, price_rubles, speed_mbps, traffic_limit_bytes, country_code, country_name, region, is_active, is_available, created_at, updated_at
 		FROM offerings
 		WHERE is_active = true AND is_available = true
 		ORDER BY created_at
@@ -89,7 +89,7 @@ func (r *Repository) GetDefault(ctx context.Context) (*Offering, error) {
 // List returns all offerings ordered by country and duration.
 func (r *Repository) List(ctx context.Context, onlyActive bool) ([]Offering, error) {
 	query := `
-		SELECT id, name, duration_months, price_rubles, speed_mbps, country_code, country_name, region, is_active, is_available, created_at, updated_at
+		SELECT id, name, duration_months, price_rubles, speed_mbps, traffic_limit_bytes, country_code, country_name, region, is_active, is_available, created_at, updated_at
 		FROM offerings
 	`
 	var args []any
@@ -117,13 +117,14 @@ func (r *Repository) List(ctx context.Context, onlyActive bool) ([]Offering, err
 }
 
 // Update modifies an offering.
-func (r *Repository) Update(ctx context.Context, id, name string, durationMonths, priceRubles, speedMbps int, countryCode, countryName, region string, isActive, isAvailable bool) (*Offering, error) {
+func (r *Repository) Update(ctx context.Context, id, name string, durationMonths, priceRubles, speedMbps int, trafficLimitBytes *int64, countryCode, countryName, region string, isActive, isAvailable bool) (*Offering, error) {
 	query := `
 		UPDATE offerings
 		SET name = $2, duration_months = $3, price_rubles = $4, speed_mbps = $5,
-		    country_code = $6, country_name = $7, region = $8, is_active = $9, is_available = $10, updated_at = NOW()
+		    traffic_limit_bytes = $6, country_code = $7, country_name = $8, region = $9,
+		    is_active = $10, is_available = $11, updated_at = NOW()
 		WHERE id = $1
-		RETURNING id, name, duration_months, price_rubles, speed_mbps, country_code, country_name, region, is_active, is_available, created_at, updated_at
+		RETURNING id, name, duration_months, price_rubles, speed_mbps, traffic_limit_bytes, country_code, country_name, region, is_active, is_available, created_at, updated_at
 	`
 
 	var regionPtr *string
@@ -131,7 +132,7 @@ func (r *Repository) Update(ctx context.Context, id, name string, durationMonths
 		regionPtr = &region
 	}
 
-	offering, err := r.scanOffering(ctx, query, id, name, durationMonths, priceRubles, speedMbps, countryCode, countryName, regionPtr, isActive, isAvailable)
+	offering, err := r.scanOffering(ctx, query, id, name, durationMonths, priceRubles, speedMbps, trafficLimitBytes, countryCode, countryName, regionPtr, isActive, isAvailable)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrOfferingNotFound
@@ -166,7 +167,7 @@ func (r *Repository) scanOfferingRow(row offeringScanner) (*Offering, error) {
 	var offering Offering
 	var region *string
 	err := row.Scan(
-		&offering.ID, &offering.Name, &offering.DurationMonths, &offering.PriceRubles, &offering.SpeedMbps,
+		&offering.ID, &offering.Name, &offering.DurationMonths, &offering.PriceRubles, &offering.SpeedMbps, &offering.TrafficLimitBytes,
 		&offering.CountryCode, &offering.CountryName, &region,
 		&offering.IsActive, &offering.IsAvailable, &offering.CreatedAt, &offering.UpdatedAt,
 	)

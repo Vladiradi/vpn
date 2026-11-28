@@ -6,8 +6,12 @@
 
 ```bash
 cd deploy
+cp .env.example .env
+# Замените все секреты в .env перед запуском.
 docker compose -f docker-compose.control.yml up -d
 ```
+
+Для production установите `APP_ENV=production`, уникальные секреты и реальный payment provider; `PAYMENT_PROVIDER=stub` будет отклонён при запуске.
 
 Сервисы:
 

@@ -1,6 +1,7 @@
 package users
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -12,15 +13,27 @@ type PasswordHasher interface {
 	Hash(password string) (string, error)
 }
 
+// DeviceRevoker revokes VPN access for a blocked/deleted user.
+type DeviceRevoker interface {
+	RevokeAllForUser(ctx context.Context, userID string) ([]string, error)
+}
+
+// ConfigPusher pushes updated XRay configuration to affected nodes.
+type ConfigPusher interface {
+	PushConfig(ctx context.Context, nodeID string) error
+}
+
 // Handler provides admin HTTP handlers for user management.
 type Handler struct {
-	repo   *Repository
-	hasher PasswordHasher
+	repo       *Repository
+	hasher     PasswordHasher
+	deviceRepo DeviceRevoker
+	pusher     ConfigPusher
 }
 
 // NewHandler creates a new user handler.
-func NewHandler(repo *Repository, hasher PasswordHasher) *Handler {
-	return &Handler{repo: repo, hasher: hasher}
+func NewHandler(repo *Repository, hasher PasswordHasher, deviceRepo DeviceRevoker, pusher ConfigPusher) *Handler {
+	return &Handler{repo: repo, hasher: hasher, deviceRepo: deviceRepo, pusher: pusher}
 }
 
 // CreateRequest represents a request to create a user.
@@ -206,6 +219,9 @@ func (h *Handler) SetStatus(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to set status")
 		return
 	}
+	if req.Status == StatusBlocked {
+		h.revokeVPNAccess(r.Context(), id)
+	}
 
 	respondJSON(w, http.StatusOK, map[string]string{"status": string(req.Status)})
 }
@@ -231,8 +247,28 @@ func (h *Handler) Delete(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to delete user")
 		return
 	}
+	h.revokeVPNAccess(r.Context(), id)
 
 	respondJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+}
+
+func (h *Handler) revokeVPNAccess(ctx context.Context, userID string) {
+	if h.deviceRepo == nil {
+		return
+	}
+	nodeIDs, err := h.deviceRepo.RevokeAllForUser(ctx, userID)
+	if err != nil {
+		log.Printf("revoke devices for user %s failed: %v", userID, err)
+		return
+	}
+	if h.pusher == nil {
+		return
+	}
+	for _, nodeID := range nodeIDs {
+		if err := h.pusher.PushConfig(ctx, nodeID); err != nil {
+			log.Printf("push config after user %s revocation to node %s failed: %v", userID, nodeID, err)
+		}
+	}
 }
 
 func respondJSON(w http.ResponseWriter, status int, payload any) {

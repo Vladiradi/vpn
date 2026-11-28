@@ -130,7 +130,7 @@ func (r *Repository) ListByUser(ctx context.Context, userID string) ([]Device, e
 // Revoke marks a device as revoked.
 func (r *Repository) Revoke(ctx context.Context, id, userID string) error {
 	result, err := r.pool.Exec(ctx,
-		"UPDATE devices SET revoked_at = NOW() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
+		"UPDATE devices SET revoked_at = NOW(), updated_at = NOW() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
 		id, userID)
 	if err != nil {
 		return fmt.Errorf("revoke device: %w", err)
@@ -139,6 +139,34 @@ func (r *Repository) Revoke(ctx context.Context, id, userID string) error {
 		return ErrDeviceNotFound
 	}
 	return nil
+}
+
+// RevokeAllForUser revokes all active devices and returns affected node IDs.
+func (r *Repository) RevokeAllForUser(ctx context.Context, userID string) ([]string, error) {
+	rows, err := r.pool.Query(ctx,
+		`UPDATE devices SET revoked_at = NOW(), updated_at = NOW()
+		 WHERE user_id = $1 AND revoked_at IS NULL AND node_id IS NOT NULL
+		 RETURNING node_id`,
+		userID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("revoke all user devices: %w", err)
+	}
+	defer rows.Close()
+
+	seen := make(map[string]struct{})
+	var nodeIDs []string
+	for rows.Next() {
+		var nodeID string
+		if err := rows.Scan(&nodeID); err != nil {
+			return nil, fmt.Errorf("scan revoked device node: %w", err)
+		}
+		if _, ok := seen[nodeID]; !ok {
+			seen[nodeID] = struct{}{}
+			nodeIDs = append(nodeIDs, nodeID)
+		}
+	}
+	return nodeIDs, rows.Err()
 }
 
 // LinkToSubscription attaches a device to a subscription.
@@ -199,13 +227,26 @@ func (r *Repository) UserHasDeviceOnNode(ctx context.Context, userID, nodeID str
 	return count > 0, nil
 }
 
-// ListByNode returns all active devices assigned to a node.
+// ListByNode returns devices currently authorized to use a node.
 func (r *Repository) ListByNode(ctx context.Context, nodeID string) ([]Device, error) {
 	query := `
-		SELECT id, user_id, subscription_id, name, uuid, protocol, node_id, created_at, revoked_at
-		FROM devices
-		WHERE node_id = $1 AND revoked_at IS NULL
-		ORDER BY created_at DESC
+		SELECT d.id, d.user_id, d.subscription_id, d.name, d.uuid, d.protocol, d.node_id, d.created_at, d.revoked_at
+		FROM devices d
+		JOIN users u ON u.id = d.user_id
+		LEFT JOIN subscriptions s ON s.id = d.subscription_id
+		WHERE d.node_id = $1
+		  AND d.revoked_at IS NULL
+		  AND d.enabled = TRUE
+		  AND u.status = 'active'
+		  AND (
+		    d.subscription_id IS NULL
+		    OR (
+		      s.status = 'active'
+		      AND (s.expires_at IS NULL OR s.expires_at > NOW())
+		      AND (s.traffic_limit_bytes IS NULL OR s.total_traffic_bytes < s.traffic_limit_bytes)
+		    )
+		  )
+		ORDER BY d.created_at DESC
 	`
 
 	rows, err := r.pool.Query(ctx, query, nodeID)

@@ -89,3 +89,24 @@ func TestConfigBuilder_Build_MissingShortIDs(t *testing.T) {
 		t.Fatal("expected error for missing short ids")
 	}
 }
+
+func TestConfigBuilder_EmptyClientsUsesRandomPlaceholder(t *testing.T) {
+	cfg, err := NewConfigBuilder(NodeConfig{
+		RealityDest:       "www.microsoft.com",
+		RealityPrivateKey: "test-private-key",
+		RealityShortIDs:   []string{"0123456789abcdef"},
+	}, nil).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbounds := cfg["inbounds"].([]map[string]any)
+	settings := inbounds[0]["settings"].(map[string]any)
+	clients := settings["clients"].([]map[string]any)
+	if len(clients) != 1 || clients[0]["id"] == "00000000-0000-0000-0000-000000000000" {
+		t.Fatalf("unsafe placeholder clients: %+v", clients)
+	}
+	fallbacks := settings["fallbacks"].([]map[string]any)
+	if fallbacks[0]["dest"] != "127.0.0.1:80" {
+		t.Fatalf("default decoy = %v, want 127.0.0.1:80", fallbacks[0]["dest"])
+	}
+}

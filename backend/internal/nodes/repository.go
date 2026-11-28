@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -25,22 +26,27 @@ func NewRepository(pool *pgxpool.Pool) *Repository {
 }
 
 // Create inserts a new node. Returns the node and the plaintext enroll token.
-func (r *Repository) Create(ctx context.Context, name, hostname string, publicIP *string) (*Node, string, error) {
+func (r *Repository) Create(ctx context.Context, name, hostname, countryCode string, publicIP *string) (*Node, string, error) {
+	countryCode, ok := normalizeCountryCode(countryCode)
+	if !ok {
+		return nil, "", fmt.Errorf("invalid country code")
+	}
+
 	enrollToken, enrollHash, err := generateTokenAndHash()
 	if err != nil {
 		return nil, "", fmt.Errorf("generate enroll token: %w", err)
 	}
 
 	query := `
-		INSERT INTO nodes (name, hostname, ip, status, token_hash, api_token)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		RETURNING id, name, hostname, ip, status, token_hash, api_token, created_at, updated_at
+		INSERT INTO nodes (name, hostname, country_code, ip, status, token_hash, api_token)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING id, name, hostname, country_code, ip, status, token_hash, api_token, created_at, updated_at
 	`
 
 	var node Node
 	var rawIP *string
-	err = r.pool.QueryRow(ctx, query, name, hostname, publicIP, StatusOffline, enrollHash, enrollHash).Scan(
-		&node.ID, &node.Name, &node.Hostname, &rawIP, &node.Status,
+	err = r.pool.QueryRow(ctx, query, name, hostname, countryCode, publicIP, StatusOffline, enrollHash, enrollHash).Scan(
+		&node.ID, &node.Name, &node.Hostname, &node.CountryCode, &rawIP, &node.Status,
 		&node.TokenHash, &node.APIToken, &node.CreatedAt, &node.UpdatedAt,
 	)
 	if err != nil {
@@ -54,7 +60,7 @@ func (r *Repository) Create(ctx context.Context, name, hostname string, publicIP
 // GetByID returns a node by ID.
 func (r *Repository) GetByID(ctx context.Context, id string) (*Node, error) {
 	query := `
-		SELECT id, name, hostname, ip, status, token_hash, api_token,
+		SELECT id, name, hostname, country_code, ip, status, token_hash, api_token,
 		       reality_dest, reality_private_key, reality_public_key, reality_short_ids, decoy_host,
 		       last_seen_at, created_at, updated_at
 		FROM nodes
@@ -74,7 +80,7 @@ func (r *Repository) GetByID(ctx context.Context, id string) (*Node, error) {
 // GetByAPITokenHash returns a node by API token hash.
 func (r *Repository) GetByAPITokenHash(ctx context.Context, hash string) (*Node, error) {
 	query := `
-		SELECT id, name, hostname, ip, status, token_hash, api_token,
+		SELECT id, name, hostname, country_code, ip, status, token_hash, api_token,
 		       reality_dest, reality_private_key, reality_public_key, reality_short_ids, decoy_host,
 		       last_seen_at, created_at, updated_at
 		FROM nodes
@@ -94,7 +100,7 @@ func (r *Repository) GetByAPITokenHash(ctx context.Context, hash string) (*Node,
 // List returns all nodes.
 func (r *Repository) List(ctx context.Context) ([]Node, error) {
 	query := `
-		SELECT id, name, hostname, ip, status, token_hash, api_token,
+		SELECT id, name, hostname, country_code, ip, status, token_hash, api_token,
 		       reality_dest, reality_private_key, reality_public_key, reality_short_ids, decoy_host,
 		       last_seen_at, created_at, updated_at
 		FROM nodes
@@ -131,20 +137,26 @@ func (r *Repository) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
-// UpdateConfig updates node XRay/REALITY configuration.
+// UpdateConfig updates editable node configuration.
 func (r *Repository) UpdateConfig(ctx context.Context, id string, cfg NodeConfigUpdate) error {
+	countryCode, ok := normalizeCountryCode(cfg.CountryCode)
+	if !ok {
+		return fmt.Errorf("update node config: invalid country code")
+	}
+
 	query := `
 		UPDATE nodes
-		SET reality_dest = $2,
-		    reality_private_key = $3,
-		    reality_public_key = $4,
-		    reality_short_ids = $5,
-		    decoy_host = $6,
+		SET country_code = $2,
+		    reality_dest = $3,
+		    reality_private_key = $4,
+		    reality_public_key = $5,
+		    reality_short_ids = $6,
+		    decoy_host = $7,
 		    updated_at = NOW()
 		WHERE id = $1
 	`
 
-	result, err := r.pool.Exec(ctx, query, id, cfg.RealityDest, cfg.RealityPrivateKey,
+	result, err := r.pool.Exec(ctx, query, id, countryCode, cfg.RealityDest, cfg.RealityPrivateKey,
 		cfg.RealityPublicKey, cfg.RealityShortIDs, cfg.DecoyHost)
 	if err != nil {
 		return fmt.Errorf("update node config: %w", err)
@@ -155,23 +167,24 @@ func (r *Repository) UpdateConfig(ctx context.Context, id string, cfg NodeConfig
 	return nil
 }
 
-// FindByCountry returns the first active node matching the country.
-// MVP: country matching is done by checking node name/country metadata.
-// In production this should use a dedicated country_code column.
+// FindByCountry returns an online node matching the country.
 func (r *Repository) FindByCountry(ctx context.Context, countryCode string) (*Node, error) {
-	// For MVP we match by hostname prefix or assume the only node serves Germany.
-	// A dedicated node.country_code column can be added in a future migration.
+	countryCode, ok := normalizeCountryCode(countryCode)
+	if !ok {
+		return nil, ErrNodeNotFound
+	}
+
 	query := `
-		SELECT id, name, hostname, ip, status, token_hash, api_token,
+		SELECT id, name, hostname, country_code, ip, status, token_hash, api_token,
 		       reality_dest, reality_private_key, reality_public_key, reality_short_ids, decoy_host,
 		       last_seen_at, created_at, updated_at
 		FROM nodes
-		WHERE status = $1
+		WHERE UPPER(country_code) = $1 AND status = $2
 		ORDER BY created_at
 		LIMIT 1
 	`
 
-	node, err := r.scanNode(ctx, query, StatusOnline)
+	node, err := r.scanNode(ctx, query, countryCode, StatusOnline)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNodeNotFound
@@ -194,11 +207,21 @@ func (r *Repository) UpdateStatus(ctx context.Context, id string, status Status)
 
 // NodeConfigUpdate holds editable node configuration fields.
 type NodeConfigUpdate struct {
+	CountryCode       string
 	RealityDest       *string
 	RealityPrivateKey *string
 	RealityPublicKey  *string
 	RealityShortIDs   []string
 	DecoyHost         *string
+}
+
+func normalizeCountryCode(countryCode string) (string, bool) {
+	countryCode = strings.ToUpper(strings.TrimSpace(countryCode))
+	if len(countryCode) != 2 || countryCode[0] < 'A' || countryCode[0] > 'Z' ||
+		countryCode[1] < 'A' || countryCode[1] > 'Z' {
+		return "", false
+	}
+	return countryCode, true
 }
 
 func (r *Repository) scanNode(ctx context.Context, query string, args ...any) (*Node, error) {
@@ -216,7 +239,7 @@ func (r *Repository) scanNodeRow(row nodeScanner) (*Node, error) {
 	var rawIP *string
 
 	err := row.Scan(
-		&node.ID, &node.Name, &node.Hostname, &rawIP, &node.Status,
+		&node.ID, &node.Name, &node.Hostname, &node.CountryCode, &rawIP, &node.Status,
 		&node.TokenHash, &node.APIToken,
 		&node.RealityDest, &node.RealityPrivateKey, &node.RealityPublicKey,
 		&node.RealityShortIDs, &node.DecoyHost,

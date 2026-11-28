@@ -45,8 +45,8 @@ func New(cfg *config.Config, st *storage.Storage, userRepo *users.Repository, of
 	s := &Server{
 		cfg:                 cfg,
 		storage:             st,
-		authHandler:         auth.NewHandler(cfg, userRepo, tokenService),
-		userHandler:         users.NewHandler(userRepo, passwordHasher{}),
+		authHandler:         auth.NewHandler(cfg, userRepo, tokenService, auth.NewSessionRepository(st.Postgres.Pool)),
+		userHandler:         users.NewHandler(userRepo, passwordHasher{}, deviceRepo, hub),
 		offeringHandler:     offerings.NewHandler(offeringRepo),
 		billingHandler:      billing.NewHandler(billingRepo, offeringRepo, deviceRepo, nodeRepo, hub, paymentsProvider(cfg)),
 		clientAppsHandler:   clientapps.NewHandler(),
@@ -56,7 +56,7 @@ func New(cfg *config.Config, st *storage.Storage, userRepo *users.Repository, of
 		publicSubHandler:    subscription.NewPublicHandler(billingRepo, deviceRepo, nodeRepo),
 		trafficHandler:      traffic.NewHandler(trafficRepo),
 		agentWSHandler:      agentWS,
-		authMW:              middleware.Auth(tokenService),
+		authMW:              middleware.Auth(tokenService, userRepo),
 		mux:                 http.NewServeMux(),
 	}
 	s.routes()
@@ -72,6 +72,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/auth/login", s.authHandler.Login)
 	s.mux.HandleFunc("/api/v1/auth/google", s.authHandler.GoogleLogin)
 	s.mux.HandleFunc("/api/v1/auth/telegram", s.authHandler.TelegramLogin)
+	s.mux.HandleFunc("/api/v1/auth/refresh", s.authHandler.Refresh)
+	s.mux.HandleFunc("/api/v1/auth/logout", s.authHandler.Logout)
 
 	// Agent websocket endpoint (authenticated by node token, not JWT)
 	s.mux.Handle("/api/v1/nodes/stream", s.agentWSHandler)
@@ -119,6 +121,9 @@ func (s *Server) routes() {
 
 	myDevicesHandler := s.authMW(http.HandlerFunc(s.handleMyDevices))
 	s.mux.Handle("/api/v1/me/devices", myDevicesHandler)
+
+	myDeviceRevokeHandler := s.authMW(http.HandlerFunc(s.deviceHandler.RevokeForMe))
+	s.mux.Handle("/api/v1/me/devices/{id}", myDeviceRevokeHandler)
 
 	myDeviceConfigHandler := s.authMW(http.HandlerFunc(s.subscriptionHandler.GetConfig))
 	s.mux.Handle("/api/v1/me/devices/{id}/config", myDeviceConfigHandler)
@@ -270,8 +275,6 @@ func (s *Server) handleMyDevices(w http.ResponseWriter, r *http.Request) {
 		s.deviceHandler.ListForMe(w, r)
 	case http.MethodPost:
 		s.deviceHandler.CreateForMe(w, r)
-	case http.MethodDelete:
-		s.deviceHandler.RevokeForMe(w, r)
 	default:
 		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
@@ -313,8 +316,10 @@ func paymentsProvider(cfg *config.Config) payments.Provider {
 	switch cfg.PaymentProvider {
 	case "platega":
 		return payments.NewPlategaProvider(cfg.PlategaAPIKey, cfg.PlategaEndpoint)
-	default:
+	case "stub":
 		return payments.NewStubProvider()
+	default:
+		return payments.NewUnavailableProvider(cfg.PaymentProvider)
 	}
 }
 

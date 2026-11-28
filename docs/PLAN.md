@@ -173,7 +173,7 @@
 | `panel.example.com/admin/*` | `admin-ui:3000` |
 | `panel.example.com/*` | `user-ui:3000` |
 
-Админка NPM: `http://<vps1-ip>:81`.
+Админка NPM доступна только на loopback: `ssh -L 8181:127.0.0.1:81 user@<vps1-ip>`, затем `http://127.0.0.1:8181`.
 
 ### 4.4. XRay + REALITY
 
@@ -287,7 +287,8 @@ POST /api/v1/auth/register          # первый админ (email/password)
 POST /api/v1/auth/login             # email/password
 POST /api/v1/auth/google            # Google OAuth
 POST /api/v1/auth/telegram          # Telegram Login
-POST /api/v1/auth/refresh           # обновление access token
+POST /api/v1/auth/refresh           # ротация refresh token и обновление access token
+POST /api/v1/auth/logout            # отзыв refresh token
 ```
 
 ### Admin
@@ -359,7 +360,7 @@ WS /api/v1/nodes/stream             # WebSocket для node-agent
 - **Panel API** только по HTTPS через Nginx Proxy Manager + Let's Encrypt.
 - **node-agent** подключается исходящим WSS, предъявляет токен.
 - **XRay gRPC API** слушает только `127.0.0.1` внутри VPN-ноды.
-- **Firewall VPS 1**: только `22/TCP` (SSH ключ), `80/TCP`, `443/TCP`, `81/TCP` (NPM admin).
+- **Firewall VPS 1**: публично только `22/TCP` (SSH ключ), `80/TCP`, `443/TCP`; NPM admin `81/TCP` доступен через `127.0.0.1` и SSH tunnel.
 - **Firewall VPS 2+**: только `22/TCP` (SSH ключ), `443/TCP`, `443/UDP`.
 - **SSH** — ключи, нестандартный порт, fail2ban.
 - **OAuth/Telegram** проверяются на backend.
@@ -374,13 +375,15 @@ WS /api/v1/nodes/stream             # WebSocket для node-agent
 
 ```bash
 cd deploy
+cp .env.example .env
+# Заменить все secrets в .env.
 docker compose -f docker-compose.control.yml up -d
 ```
 
 После запуска:
 
-1. Открыть `http://<vps1-ip>:81`.
-2. Войти в NPM (`admin@example.com` / `changeme`), сменить пароль.
+1. Открыть SSH tunnel `ssh -L 8181:127.0.0.1:81 user@<vps1-ip>` и перейти на `http://127.0.0.1:8181`.
+2. Войти в NPM (`admin@example.com` / `changeme`), сразу сменить пароль.
 3. Настроить Proxy Hosts для домена `panel.example.com` → `panel-api:8080`.
 4. Запросить Let's Encrypt.
 
@@ -427,7 +430,7 @@ docker compose -f docker-compose.vpn.yml up -d
 
 - [x] Google OAuth 2.0 backend flow (`POST /api/v1/auth/google`).
 - [x] Telegram Login Widget verification (`POST /api/v1/auth/telegram`).
-- [x] Объединённый аккаунт по email (link Google/Telegram ID к существующему пользователю).
+- [x] Google ID может быть связан только с проверенным email. Telegram identity связывается только по проверенному Telegram ID; автоматическая связка по переданному клиентом email запрещена.
 - [ ] Обновление frontend login page (отложено до фронтенд-фазы).
 
 ### ✅ Фаза 3. Генерация XRay конфига
@@ -442,7 +445,7 @@ docker compose -f docker-compose.vpn.yml up -d
 ### ✅ Фаза 4. Пользователи, устройства и доставка конфига
 
 - [x] Admin CRUD пользователей (`GET/POST /api/v1/users`, `GET/PUT/DELETE /api/v1/users/{id}`, `POST /api/v1/users/{id}/status`).
-- [x] Пользователь создаёт/удаляет своё устройство (`GET/POST/DELETE /api/v1/me/devices`), выбирая ноду.
+- [x] Устройство автоматически создаётся при активации подписки; пользователь видит свои устройства (`GET /api/v1/me/devices`) и может отозвать своё устройство (`DELETE /api/v1/me/devices/{id}`). Самостоятельный выбор ноды и обход подписки запрещены.
 - [x] Admin может создать устройство для пользователя (`POST /api/v1/users/{id}/devices`).
 - [x] UUID устройства добавляется в XRay inbound clients и пушится агенту при создании/отзыве.
 - [x] Генерация VLESS-URI и sing-box JSON (`internal/subscription`).

@@ -126,7 +126,7 @@ vpn/
 
 - **Фундамент:** монорепо, конфигурация под режимы `panel`/`agent`, PostgreSQL + Redis, миграции, email/password auth (Argon2id + JWT), разделённые compose-файлы, Nginx Proxy Manager.
 - **Управление нодами:** CRUD нод, enroll-токены, WebSocket endpoint `/api/v1/nodes/stream`, node-agent с heartbeat и реконнектом, статус online/offline в панели.
-- **OAuth + Telegram:** Google OAuth 2.0 backend flow, Telegram Login Widget verification, объединение аккаунтов по email.
+- **OAuth + Telegram:** Google OAuth 2.0 backend flow с проверкой email_verified, Telegram Login Widget verification с ограничением auth_date; Telegram не привязывается к аккаунтам по client-supplied email.
 - **XRay конфиг:** генератор `config.json` (VLESS + REALITY + fallback на decoy), генерация keypair и short IDs, хранение ключей в `nodes`, отправка конфига агенту через WebSocket, агент пишет `/data/xray/config.json` и перезапускает контейнер XRay через Docker API.
 - **Пользователи и устройства:** admin CRUD пользователей, устройства пользователя (авто-создание после оплаты, авто-назначение ноды по стране), UUID в XRay inbound clients, доставка конфига (VLESS URI, sing-box JSON, QR PNG, скачивание файла).
 - **Тарифы и подписки:** `offerings` (страны, цена, срок, `is_available`), сидеры Германия (доступна) и Финляндия (заглушка), подписки со статусами, заглушка оплаты, `subscription_token` и публичный `GET /sub/{token}` с роутингом по User-Agent (sing-box JSON vs VLESS URI plain text).
@@ -155,7 +155,8 @@ POST /api/v1/auth/register          # первый админ (email/password)
 POST /api/v1/auth/login             # email/password
 POST /api/v1/auth/google            # Google OAuth
 POST /api/v1/auth/telegram          # Telegram Login
-POST /api/v1/auth/refresh           # обновление access token
+POST /api/v1/auth/refresh           # ротация refresh token и обновление access token
+POST /api/v1/auth/logout            # отзыв refresh token
 ```
 
 ### Admin
@@ -187,7 +188,8 @@ POST              /api/v1/subscriptions/{id}/pay   # заглушка оплат
 ```text
 GET  /api/v1/me                     # профиль + подписка + устройства
 
-GET/POST/DELETE  /api/v1/me/devices
+GET              /api/v1/me/devices
+DELETE           /api/v1/me/devices/{id}
 GET  /api/v1/me/devices/{id}/config  # VLESS URI + sing-box JSON
 GET  /api/v1/me/devices/{id}/qr      # PNG QR-код
 GET  /api/v1/me/devices/{id}/file?format=vless|sing-box
@@ -218,7 +220,7 @@ WS  /api/v1/nodes/stream            # WebSocket для node-agent
 - Panel API только по HTTPS через Nginx Proxy Manager + Let's Encrypt.
 - node-agent подключается к панели исходящим WSS, предъявляет токен.
 - XRay gRPC API слушает только `127.0.0.1` внутри VPN-ноды.
-- Firewall VPS 1: только `22/TCP` (SSH ключ), `80/TCP`, `443/TCP`, `81/TCP` (NPM admin).
+- Firewall VPS 1: публично только `22/TCP` (SSH ключ), `80/TCP`, `443/TCP`; NPM admin `81/TCP` доступен через `127.0.0.1` и SSH tunnel.
 - Firewall VPS 2+: только `22/TCP` (SSH ключ), `443/TCP`, `443/UDP`.
 - OAuth/Telegram проверяются на backend.
 - Секреты в `.env` / Docker secrets, не в git.
@@ -231,6 +233,8 @@ WS  /api/v1/nodes/stream            # WebSocket для node-agent
 ```bash
 # VPS 1 — control plane
 cd deploy
+cp .env.example .env
+# Заменить все secrets в .env.
 docker compose -f docker-compose.control.yml up -d
 
 # VPS 2 — VPN node

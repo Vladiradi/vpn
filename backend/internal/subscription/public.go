@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/vpn-project/backend/internal/billing"
 	"github.com/vpn-project/backend/internal/devices"
@@ -50,8 +51,8 @@ func (h *PublicHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if sub.Status != billing.StatusActive {
-		respondError(w, http.StatusForbidden, "subscription is not active")
+	if reason := subscriptionUnavailable(sub, time.Now()); reason != "" {
+		respondError(w, http.StatusForbidden, reason)
 		return
 	}
 
@@ -105,3 +106,15 @@ func (h *PublicHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte(uri))
 }
 
+func subscriptionUnavailable(sub *billing.Subscription, now time.Time) string {
+	if sub.Status != billing.StatusActive {
+		return "subscription is not active"
+	}
+	if sub.ExpiresAt != nil && !sub.ExpiresAt.After(now) {
+		return "subscription has expired"
+	}
+	if sub.TrafficLimitBytes != nil && sub.TotalTrafficBytes >= *sub.TrafficLimitBytes {
+		return "subscription traffic limit exceeded"
+	}
+	return ""
+}

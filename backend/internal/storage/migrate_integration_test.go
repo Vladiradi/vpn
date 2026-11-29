@@ -38,13 +38,13 @@ func TestMigrateUpPostgresIntegration(t *testing.T) {
 		}
 		defer conn.Close(context.Background())
 
-		assertMigrationVersion(t, ctx, conn, 8)
+		assertMigrationVersion(t, ctx, conn, 9)
 		assertFreshSchema(t, ctx, conn)
 
 		if err := MigrateUp(dsn); err != nil {
 			t.Fatalf("run migrations a second time: %v", err)
 		}
-		assertMigrationVersion(t, ctx, conn, 8)
+		assertMigrationVersion(t, ctx, conn, 9)
 	})
 
 	t.Run("legacy subscriptions", func(t *testing.T) {
@@ -72,7 +72,7 @@ func TestMigrateUpPostgresIntegration(t *testing.T) {
 		if err := MigrateUp(dsn); err != nil {
 			t.Fatalf("upgrade legacy database: %v", err)
 		}
-		assertMigrationVersion(t, ctx, conn, 8)
+		assertMigrationVersion(t, ctx, conn, 9)
 
 		var gotUserID, gotToken string
 		var gotExpiresAt time.Time

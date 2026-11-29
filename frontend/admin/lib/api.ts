@@ -108,7 +108,7 @@ async function refreshAccessToken(): Promise<string | null> {
 
   refreshPromise = (async () => {
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/auth/refresh`, {
+      const res = await fetch(`${API_BASE_URL}/api/v1/auth/admin/refresh`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ refresh_token: state.refreshToken }),
@@ -142,7 +142,7 @@ async function request<T>(
   };
 
   let res = await send(token);
-  if (res.status === 401 && token && path !== "/api/v1/auth/refresh") {
+  if (res.status === 401 && token && path !== "/api/v1/auth/admin/refresh") {
     const refreshedToken = await refreshAccessToken();
     if (refreshedToken) res = await send(refreshedToken);
   }
@@ -164,38 +164,38 @@ async function request<T>(
 
 export function logout(refreshToken: string | null) {
   if (!refreshToken) return Promise.resolve();
-  return request<void>("/api/v1/auth/logout", {
+  return request<void>("/api/v1/auth/admin/logout", {
     method: "POST",
     body: JSON.stringify({ refresh_token: refreshToken }),
   });
 }
 
 export function login(email: string, password: string) {
-  return request<TokenPair>("/api/v1/auth/login", {
+  return request<TokenPair>("/api/v1/auth/admin/login", {
     method: "POST",
     body: JSON.stringify({ email, password }),
   });
 }
 
 export function getMe(token: string) {
-  return request<Me>("/api/v1/me", {}, token);
+  return request<Me>("/api/v1/admin/me", {}, token);
 }
 
 export function listUsers(token: string) {
   return request<{ users: User[] }>("/api/v1/users", {}, token);
 }
 
-export function createUser(token: string, payload: Partial<User> & { email: string; password?: string; role: "admin" | "user" }) {
+export function createUser(token: string, payload: { email: string; password?: string }) {
   return request<User>("/api/v1/users", {
     method: "POST",
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, role: "user" }),
   }, token);
 }
 
-export function updateUser(token: string, id: string, payload: { email: string; role: "admin" | "user" }) {
+export function updateUser(token: string, id: string, payload: { email: string }) {
   return request<User>(`/api/v1/users/${id}`, {
     method: "PUT",
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ ...payload, role: "user" }),
   }, token);
 }
 

@@ -4,8 +4,12 @@ set -eu
 BACKUP_DIR="${BACKUP_DIR:-/backups}"
 RETAIN_COUNT="${RETAIN_COUNT:-7}"
 PGHOST="${PGHOST:-postgres}"
-PGUSER="${PGUSER:-vpn}"
-PGDATABASE="${PGDATABASE:-vpn}"
+PGUSER="${PGUSER:-vpn_service}"
+PGPASSWORD="${PGPASSWORD:-}"
+PGDATABASE="${PGDATABASE:-vpn_service}"
+ADMIN_PGUSER="${ADMIN_PGUSER:-vpn_admin}"
+ADMIN_PGPASSWORD="${ADMIN_PGPASSWORD:-}"
+ADMIN_PGDATABASE="${ADMIN_PGDATABASE:-vpn_admin}"
 
 case "$RETAIN_COUNT" in
   ''|*[!0-9]*)
@@ -21,10 +25,13 @@ fi
 umask 077
 mkdir -p "$BACKUP_DIR"
 
-run_backup() {
-  TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-  FILE="$BACKUP_DIR/vpn_${TIMESTAMP}.sql.gz"
-  TEMP_SQL=$(mktemp "$BACKUP_DIR/.vpn_${TIMESTAMP}.XXXXXX")
+backup_database() (
+  LABEL=$1
+  USER=$2
+  PASSWORD=$3
+  DATABASE=$4
+  FILE="$BACKUP_DIR/${LABEL}_${TIMESTAMP}.sql.gz"
+  TEMP_SQL=$(mktemp "$BACKUP_DIR/.${LABEL}_${TIMESTAMP}.XXXXXX")
   TEMP_GZ="${TEMP_SQL}.gz"
 
   trap 'rm -f "$TEMP_SQL" "$TEMP_GZ"' EXIT
@@ -37,20 +44,26 @@ run_backup() {
 
   echo "[$(date -Iseconds)] Starting backup: $FILE"
   # Keep pg_dump out of a pipeline so its failure cannot be hidden by gzip.
-  pg_dump -h "$PGHOST" -U "$PGUSER" -d "$PGDATABASE" --clean --if-exists --file="$TEMP_SQL"
+  PGPASSWORD="$PASSWORD" pg_dump -h "$PGHOST" -U "$USER" -d "$DATABASE" --clean --if-exists --file="$TEMP_SQL"
   gzip -c "$TEMP_SQL" > "$TEMP_GZ"
   gzip -t "$TEMP_GZ"
   mv "$TEMP_GZ" "$FILE"
   rm -f "$TEMP_SQL"
   trap - EXIT HUP INT TERM
 
-  # Rotate only after the new backup has been written and verified.
-  ls -1t "$BACKUP_DIR"/vpn_*.sql.gz | tail -n +$((RETAIN_COUNT + 1)) | while read -r old; do
+  # Rotate each database independently only after its new backup is verified.
+  ls -1t "$BACKUP_DIR"/${LABEL}_*.sql.gz | tail -n +$((RETAIN_COUNT + 1)) | while read -r old; do
     echo "[$(date -Iseconds)] Removing old backup: $old"
     rm -f "$old"
   done
 
   echo "[$(date -Iseconds)] Backup done: $FILE"
+)
+
+run_backup() {
+  TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+  backup_database vpn_service "$PGUSER" "$PGPASSWORD" "$PGDATABASE"
+  backup_database vpn_admin "$ADMIN_PGUSER" "$ADMIN_PGPASSWORD" "$ADMIN_PGDATABASE"
 }
 
 if [ "${1:-}" = "backup" ]; then

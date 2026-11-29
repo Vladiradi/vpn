@@ -9,6 +9,8 @@
 **Деплой:** Docker Compose → Kubernetes (minikube)
 **Принцип:** всё работает в контейнерах, никакой установки ПО на хост VPS.
 
+> **Статус Step 2:** локальные критерии завершены. Loopback PostgreSQL integration, `go test -race ./...` и `go vet ./...` прошли; in-place upgrade `vpn-step0`, раздельная auth, refresh/logout, Playwright admin login и restore обеих БД проверены. Существующие volumes и UUID сохранены, стек остаётся запущенным. Это локальный результат, а не production rollout: реальные VPS не изменялись.
+
 ---
 
 ## Архитектура
@@ -84,8 +86,9 @@ vpn/
 │   ├── internal/
 │   │   ├── config/             # Config под режимы panel и agent
 │   │   ├── server/             # HTTP-сервер и роутинг
-│   │   ├── auth/               # JWT, Argon2, Google OAuth, Telegram
-│   │   ├── users/              # пользователи и роли
+│   │   ├── auth/               # раздельные admin/customer JWT, OAuth, Telegram, sessions
+│   │   ├── admins/             # admin identity repository для vpn_admin
+│   │   ├── users/              # customer users в vpn_service
 │   │   ├── nodes/              # управление VPN-нодами, enroll-токены
 │   │   ├── devices/            # устройства пользователей (VLESS UUID)
 │   │   ├── offerings/          # страны/тарифы
@@ -97,7 +100,7 @@ vpn/
 │   │   ├── xray/               # генерация XRay config.json, REALITY keys
 │   │   ├── agentstream/        # WebSocket hub для связи с агентами
 │   │   ├── dockerctl/          # Docker API client для агента
-│   │   ├── storage/            # PostgreSQL + Redis + миграции (7 миграций)
+│   │   ├── storage/            # два pool; service migrations до 9 + migrations-admin
 │   │   └── middleware/
 │   ├── Dockerfile
 │   ├── Dockerfile.agent
@@ -133,6 +136,27 @@ vpn/
 - **Фронтенд:** User UI (логин Google/Telegram, выбор страны/тарифа, заглушка оплаты, кабинет с QR/ссылками/приложениями) и Admin UI (пользователи, подписки, ноды со статистикой, тарифы), i18n RU/EN.
 - **Обсервбилити и бэкапы:** отдельный контейнер `log-server` (rsyslog + logrotate, ~1 GB лимит), метрики трафика (`traffic_stats`, агент шлёт `xray api statsquery` раз в 60 сек, admin endpoints `GET /api/v1/admin/traffic` и `/api/v1/admin/nodes/{id}/traffic`), контейнер `backup` (pg_dump с ротацией), GitHub Actions CI/CD + GitLab CI, манифесты Minikube.
 
+## Step 2: разделение `vpn_admin` и `vpn_service` (локальные критерии завершены)
+
+В незакоммиченном рабочем дереве присутствуют следующие реализованные компоненты:
+
+- `storage.Storage` содержит service pool `Postgres` и admin pool `AdminPostgres`; оба участвуют в `Close` и `Ping`. `Config` связывает `ServiceDatabaseURL` с `DATABASE_URL` и `AdminDatabaseURL` с `ADMIN_DATABASE_URL`; production validation требует разные DSN и JWT secrets. Compose разделяет `DATABASE_URL`/`POSTGRES_*` для `vpn_service` и `ADMIN_DATABASE_URL`/`ADMIN_POSTGRES_*` для `vpn_admin`, а также `JWT_SECRET` и `ADMIN_JWT_SECRET`.
+- `admins.Repository` работает с admin identity. Независимая admin-миграция `001_admin` создаёт `admins`, `auth_sessions` и `admin_audit_log`. Имя `auth_sessions` специально совпадает с customer-таблицей: один `auth.SessionRepository` используется с двумя разными pool. `admin_audit_log.target_id` не имеет cross-database FK.
+- Customer и admin `TokenService` имеют независимые issuer/audience `vpn-user` и `vpn-admin`. В `auth.Handler` есть `AdminLogin`, `AdminRefresh`, `AdminLogout` и отдельные admin session store/repository. `server.routes` регистрирует `/api/v1/auth/admin/{login,refresh,logout}` и `/api/v1/admin/me`; `adminAuthMW` и `userAuthMW` используют соответствующие token services/repositories. Admin UI уже обращается к этим endpoints, customer auth endpoints не изменены. После upgrade старые `vpn-panel` access/refresh JWT не принимаются: все пользователи и администраторы должны войти заново. Копирование sessions сохраняет хеши, expiry и rotation/revocation records, но не old-token compatibility.
+- `cmd/panel` вызывает `storage.MigratePanel(adminDSN, serviceDSN)`: сначала admin migrations, затем service БД до версии 8, копирование legacy `role=admin` identities, их sessions и audit в admin БД и только потом service migration 009. Service schema заканчивается версией **9**; 009 удаляет admin-записи из service БД и оставляет только `role=user`. Upsert по `id` обеспечивает повторяемость копирования. Безопасный rollout требует, чтобы Step 2 блокировал OAuth-only admin до установки пароля контролируемым recovery, а также admin со связанными `devices`, `subscriptions` или `legacy_subscriptions` до явного переназначения либо осознанного удаления этих ресурсов. Автоматическое или каскадное удаление таких ресурсов миграцией недопустимо.
+- Backup Compose настроен на независимые dumps `vpn_service` и `vpn_admin`.
+
+**Фактически проверено:**
+
+- На loopback PostgreSQL прошли fresh и legacy `MigratePanel`, повторный запуск/идемпотентность, блокировка OAuth-only admin и admin с VPN-ресурсами, обнаружение одной физической БД для двух DSN и DSN со scheme `postgresql`.
+- Полный `go test -race ./...` и `go vet ./...` прошли.
+- Существующий локальный `vpn-step0` обновлён in place с сохранением volumes. Service schema имеет версию **9**, admin schema — **1**; admin UUID и customer UUID сохранены. Стек остаётся запущенным.
+- Admin/customer passwords работают только в своём auth flow, cross-audience access отклоняется; refresh rotation и logout прошли.
+- Playwright admin login и same-origin API requests прошли с нулём console errors.
+- Service и admin backups восстановлены в отдельные пустые БД; число строк и версии схем совпали с источниками.
+
+Compose mount `deploy/postgres/initdb/10-create-admin.sh` создаёт admin role/БД **только при инициализации нового пустого PostgreSQL volume**. На существующем volume необходим ручной запуск `sh /docker-entrypoint-initdb.d/10-create-admin.sh` внутри `postgres` по инструкции `deploy/README.md`, пока `POSTGRES_USER`/`POSTGRES_DB` ещё идентифицируют существующие legacy role/БД. Смена этих значений на `vpn_service` не переименовывает legacy-объекты и не создаёт service role/БД на старом volume; если рабочая БД остаётся `vpn`, то же имя сохраняется в `POSTGRES_DB` и `DATABASE_URL`. Скрипт создаёт только admin role/БД и не заменяет `MigratePanel`. Локальный in-place upgrade `vpn-step0` выполнен с сохранением volumes, стек остаётся запущенным; реальные VPS не изменялись.
+
 ## В работе (фаза 8)
 
 - [x] Абстракция `payments.Provider` и stub-реализация (`backend/internal/payments/`).
@@ -152,16 +176,20 @@ vpn/
 
 ```text
 POST /api/v1/auth/register          # первый админ (email/password)
-POST /api/v1/auth/login             # email/password
-POST /api/v1/auth/google            # Google OAuth
-POST /api/v1/auth/telegram          # Telegram Login
-POST /api/v1/auth/refresh           # ротация refresh token и обновление access token
-POST /api/v1/auth/logout            # отзыв refresh token
+POST /api/v1/auth/login             # customer email/password, audience vpn-user
+POST /api/v1/auth/google            # customer Google OAuth
+POST /api/v1/auth/telegram          # customer Telegram Login
+POST /api/v1/auth/refresh           # customer refresh rotation
+POST /api/v1/auth/logout            # отзыв customer refresh token
+POST /api/v1/auth/admin/login       # admin identity из vpn_admin, audience vpn-admin
+POST /api/v1/auth/admin/refresh     # admin refresh rotation в admin БД
+POST /api/v1/auth/admin/logout      # отзыв admin refresh token
 ```
 
 ### Admin
 
 ```text
+GET  /api/v1/admin/me               # текущий admin через adminAuthMW + AdminOnly
 GET  /api/v1/admin/dashboard        # обзор: пользователи, подписки, трафик
 GET  /api/v1/admin/traffic          # статистика трафика
 GET  /api/v1/admin/nodes/{id}/traffic  # трафик конкретной ноды
@@ -209,9 +237,9 @@ WS  /api/v1/nodes/stream            # WebSocket для node-agent
 
 ## База данных
 
-Миграции: `backend/internal/storage/migrations/` (7 миграций: init, nodes+oauth, nullable password, node IP varchar, plans+subscriptions, subscription_token, traffic_stats).
+Миграции разделены на `backend/internal/storage/migrations/` (service, итоговая версия **9**) и `backend/internal/storage/migrations-admin/` (admin, версия 1). Legacy service БД сначала доводится до 8, затем `MigratePanel` копирует admin identities/sessions/audit и лишь после этого service 009 удаляет их из старого контура.
 
-Основные таблицы: `users`, `nodes` (REALITY ключи, токены), `offerings`, `subscriptions` (со `subscription_token`), `devices` (VLESS UUID), `traffic_stats`, `audit_log`.
+В `vpn_service`: customer `users` и `auth_sessions`, `nodes` (REALITY ключи, токены), `offerings`, `subscriptions` (со `subscription_token`), `devices` (VLESS UUID), `traffic_stats` и оставшийся customer `audit_log`. В `vpn_admin`: `admins`, одноимённая admin-side `auth_sessions` для общего `SessionRepository` и `admin_audit_log`; FK существуют только внутри соответствующей БД, cross-database FK нет.
 
 ---
 
@@ -252,9 +280,6 @@ Kubernetes (minikube): `deploy/k8s/minikube/` — `kubectl apply` в поряд�
 
 ## Следующий шаг
 
-Фазы 0–7 выполнены, готова база для фазы 8:
+Локальные критерии Step 2 завершены: PostgreSQL integration, `go test -race ./...`, `go vet ./...`, раздельные admin/customer API/UI flows, in-place upgrade `vpn-step0` и backup/restore обеих БД проверены. Стек остаётся запущенным. Реальные VPS не изменялись; production rollout планируется отдельно после inventory и backup.
 
-1. **Реальная интеграция platega.io** — HTTP-вызовы к API, callback/webhook, UI оплаты.
-2. **Лимиты устройств и уведомления** окончания подписки.
-3. **Расширение метрик** — графики в админке, online users, агрегация по времени.
-4. **Документация по восстановлению из бэкапа** и ручному запуску backup-контейнера.
+Следующий этап — фаза 8: реальная интеграция platega.io, лимиты/уведомления и расширение метрик.

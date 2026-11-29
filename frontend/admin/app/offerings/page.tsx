@@ -6,7 +6,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/lib/store";
 import { listOfferings, createOffering, deleteOffering, type Offering } from "@/lib/api";
 import { Nav } from "@/components/nav";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -50,16 +50,14 @@ export default function OfferingsPage() {
     if (!token) router.push("/login");
   }, [token, router]);
 
-  if (!token) return null;
-
   const { data, isLoading } = useQuery({
     queryKey: ["offerings", token],
-    queryFn: () => listOfferings(token),
+    queryFn: () => listOfferings(token!),
     enabled: !!token,
   });
 
   const create = useMutation({
-    mutationFn: () => createOffering(token, form),
+    mutationFn: () => createOffering(token!, form),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["offerings", token] });
       setIsOpen(false);
@@ -70,7 +68,7 @@ export default function OfferingsPage() {
   });
 
   const remove = useMutation({
-    mutationFn: (id: string) => deleteOffering(token, id),
+    mutationFn: (id: string) => deleteOffering(token!, id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["offerings", token] }),
     onError: (err: Error) => toast.error(err.message),
   });
@@ -78,6 +76,8 @@ export default function OfferingsPage() {
   const updateField = (field: keyof typeof form, value: string | number | boolean) => {
     setForm((prev) => ({ ...prev, [field]: value }));
   };
+
+  if (!token) return null;
 
   return (
     <div className="flex flex-1 flex-col">

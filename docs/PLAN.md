@@ -1,11 +1,13 @@
 # VPN-сервис: финальный план
 
-**Дата:** 2026-08-31  
-**Архитектура:** управляющий VPS + VPN-ноды, всё в контейнерах  
-**Ingress:** Nginx Proxy Manager  
-**Бэкенд:** Go 1.27  
-**Фронтенд:** Next.js (TypeScript)  
-**База данных:** PostgreSQL 16 + Redis 7  
+**Дата:** 2026-08-31\
+**Архитектура:** управляющий VPS + VPN-ноды, всё в контейнерах\
+**Ingress:** Nginx Proxy Manager\
+**Бэкенд:** Go 1.27\
+**Фронтенд:** Next.js (TypeScript)\
+**База данных:** PostgreSQL 16 (`vpn_service` + `vpn_admin`) + Redis 7
+
+> **Актуальный статус Step 2:** локальные критерии завершены. PostgreSQL integration и edge-case guards, `go test -race ./...`, `go vet ./...`, in-place upgrade `vpn-step0`, раздельная auth/UI и backup/restore обеих БД проверены. Существующие volumes и UUID сохранены, стек остаётся запущенным. Реальные VPS не изменялись. Детали приведены в разделе 9.1.
 
 ---
 
@@ -187,12 +189,16 @@
 
 ### Основные таблицы
 
+Step 2 разделяет физическое хранение. В `vpn_admin` находятся `admins`, admin-side `auth_sessions` (`user_id` ссылается на `admins.id`) и `admin_audit_log`; `target_id` audit не имеет cross-database FK. Общий `auth.SessionRepository` используется с admin и customer pool благодаря одинаковому имени и схеме `auth_sessions`. В `vpn_service` остаются customer `users`/`auth_sessions`, customer `audit_log` и доменные VPN-таблицы. Service migrations имеют версию 9; после 009 `users.role` допускает только `user`.
+
+Ниже приведена компактная service-схема; admin identity в неё больше не входит:
+
 ```sql
 users (
   id UUID PK,
   email VARCHAR UNIQUE NOT NULL,
   password_hash VARCHAR,           -- null для OAuth/Telegram
-  role VARCHAR,                    -- admin | user
+  role VARCHAR,                    -- только user после service 009
   status VARCHAR,                  -- active | blocked | deleted
   google_id VARCHAR UNIQUE,
   telegram_id BIGINT UNIQUE,
@@ -284,16 +290,22 @@ audit_log (
 
 ```text
 POST /api/v1/auth/register          # первый админ (email/password)
-POST /api/v1/auth/login             # email/password
-POST /api/v1/auth/google            # Google OAuth
-POST /api/v1/auth/telegram          # Telegram Login
-POST /api/v1/auth/refresh           # ротация refresh token и обновление access token
-POST /api/v1/auth/logout            # отзыв refresh token
+POST /api/v1/auth/login             # customer email/password, audience vpn-user
+POST /api/v1/auth/google            # customer Google OAuth
+POST /api/v1/auth/telegram          # customer Telegram Login
+POST /api/v1/auth/refresh           # customer refresh rotation
+POST /api/v1/auth/logout            # отзыв customer refresh token
+POST /api/v1/auth/admin/login       # только admins в vpn_admin, audience vpn-admin
+POST /api/v1/auth/admin/refresh     # admin refresh rotation в admin БД
+POST /api/v1/auth/admin/logout      # отзыв admin refresh token
 ```
+
+Admin и customer используют разные JWT secrets, issuer/audience и session stores. Admin auth endpoints и `/api/v1/admin/me` зарегистрированы в `server.routes`; admin-only handlers проходят через отдельные `adminAuthMW` с admin token service/repository, customer routes — через `userAuthMW`.
 
 ### Admin
 
 ```text
+GET  /api/v1/admin/me               # текущий admin identity
 GET  /api/v1/admin/dashboard        # обзор: пользователи, активные подписки, трафик
 
 GET  /api/v1/nodes                  # список нод
@@ -511,6 +523,25 @@ docker compose -f docker-compose.vpn.yml up -d
 - [ ] Ограничение количества устройств на подписку.
 - [ ] Уведомления об окончании подписки.
 
+### ✅ 9.1. Step 2 целевой архитектуры: разделение admin/service
+
+Этот подраздел относится к **шагу 2 из `TARGET_ARCHITECTURE.md`**, а не к старой фазе 2 (OAuth).
+
+- [x] Добавлены `Storage.AdminPostgres` и отдельные service/admin pool в API storage; `Close`/`Ping` предусматривают оба подключения.
+- [x] Добавлены `admins.Repository`, `migrations-admin/001_admin` и таблицы `admins`, admin-side `auth_sessions`, `admin_audit_log` без cross-database FK к service-сущностям. Общий `auth.SessionRepository` повторно используется с разными pool.
+- [x] Реализован `MigratePanel(adminDSN, serviceDSN)`: admin schema → service версия 8 → upsert-копирование legacy admins/sessions/audit → service версия 9, где 009 удаляет скопированные admin-записи и сохраняет customers/VPN UUID. Обновление блокируется для OAuth-only admin до установки пароля контролируемым recovery и для admin с `devices`/`subscriptions`/`legacy_subscriptions` до их явного переназначения или осознанного удаления; миграция не должна молча удалять такие ресурсы.
+- [x] Добавлены раздельные token services (`vpn-user`/`vpn-admin`) и admin handlers для login/refresh/logout; customer handlers сохраняют свои endpoints и используют отдельный session store. Старые `vpn-panel` access/refresh JWT после upgrade не принимаются: требуется повторная аутентификация всех пользователей и администраторов. Скопированные sessions сохраняют rotation/revocation records, но не совместимость старых tokens.
+- [x] Admin UI переведён на `/api/v1/auth/admin/{login,refresh,logout}` и `/api/v1/admin/me`; Compose получил раздельные `ADMIN_POSTGRES_*`, `ADMIN_DATABASE_URL`, `ADMIN_JWT_SECRET` и backup обеих БД.
+- [x] Документирована инициализация: initdb `10-create-admin.sh` автоматически применяется только на новом пустом volume; на существующем volume требуется однократный ручной запуск смонтированного скрипта по `deploy/README.md`, пока `POSTGRES_USER`/`POSTGRES_DB` ещё указывают на существующие legacy role/БД. Смена этих значений на `vpn_service` ничего не переименовывает и не создаёт service role/БД на старом volume.
+- [x] Завершены config/main/server/middleware wiring: поля DSN/admin secret и validation, вызов `MigratePanel`, admin repository/token/session dependencies, admin auth routes и `/api/v1/admin/me`.
+- [x] Полный `go test -race ./...` и `go vet ./...` прошли.
+- [x] На loopback PostgreSQL прошли fresh/legacy/idempotent `MigratePanel`, OAuth-only/admin-resource blocking, same-physical-DB detection и поддержка scheme `postgresql`.
+- [x] Service и admin backups восстановлены в отдельные пустые БД с совпадающим числом строк и версиями схем.
+- [x] Локальный `vpn-step0` обновлён in place с сохранением volumes; service schema 9, admin schema 1, admin/customer UUID сохранены, стек остаётся запущенным.
+- [x] Admin/customer passwords принимаются только своим auth flow, cross-audience access отклонён, refresh rotation/logout прошли. Playwright admin login и same-origin API requests прошли с нулём console errors.
+
+**Локальные критерии Step 2 выполнены.** Реальные VPS не изменялись; production rollout остаётся отдельной контролируемой операцией, а не невыполненным локальным критерием Step 2.
+
 ---
 
 ## 10. Структура репозитория
@@ -524,8 +555,9 @@ vpn/
 │   ├── internal/
 │   │   ├── config/
 │   │   ├── server/
-│   │   ├── auth/               # JWT, Argon2, OAuth, Telegram
-│   │   ├── users/
+│   │   ├── auth/               # раздельные admin/customer JWT, OAuth, Telegram, sessions
+│   │   ├── admins/             # admin identity в vpn_admin
+│   │   ├── users/              # customer users в vpn_service
 │   │   ├── nodes/              # управление нодами
 │   │   ├── devices/
 │   │   ├── offerings/          # страны/тарифы-заглушки
@@ -589,13 +621,10 @@ vpn/
 
 ## 12. Следующий шаг
 
-Фаза 7 выполнена полностью. Готова база для фазы 8.
+Локальные критерии **Step 2 из раздела 9.1 завершены**, включая loopback PostgreSQL integration, auth/UI checks, in-place upgrade `vpn-step0` и restore обеих БД. Реальные VPS не изменялись; их обновление планируется отдельно после production inventory и backup.
 
-Варианты дальнейшей работы:
+Следующий приоритет — фаза 8:
 
-1. **Реальная интеграция platega.io** — HTTP-вызовы к API, callback/webhook, UI оплаты.
-2. **Лимиты устройств и уведомления** окончания подписки.
-3. **Расширение метрик** — графики в админке, online users, агрегация по времени.
-4. **Документация по восстановлению из бэкапа** и ручному запуску backup-контейнера.
-
-Скажи, с чего начать.
+1. Реальная интеграция platega.io.
+2. Лимиты устройств и уведомления об окончании подписки.
+3. Расширение метрик.

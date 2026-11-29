@@ -45,7 +45,10 @@ services:
       PGHOST: "postgres"
       PGUSER: "${POSTGRES_USER:?set POSTGRES_USER}"
       PGPASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"
-      PGDATABASE: "${POSTGRES_DB:-vpn}"
+      PGDATABASE: "${POSTGRES_DB:-vpn_service}"
+      ADMIN_PGUSER: "${ADMIN_POSTGRES_USER:?set ADMIN_POSTGRES_USER}"
+      ADMIN_PGPASSWORD: "${ADMIN_POSTGRES_PASSWORD:?set ADMIN_POSTGRES_PASSWORD}"
+      ADMIN_PGDATABASE: "${ADMIN_POSTGRES_DB:-vpn_admin}"
       RETAIN_COUNT: "7"
       SCHEDULE: "0 3 * * *"
     logging: *syslog-logging
@@ -61,9 +64,13 @@ services:
     environment:
       POSTGRES_USER: "${POSTGRES_USER:?set POSTGRES_USER}"
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}"
-      POSTGRES_DB: "${POSTGRES_DB:-vpn}"
+      POSTGRES_DB: "${POSTGRES_DB:-vpn_service}"
+      ADMIN_POSTGRES_USER: "${ADMIN_POSTGRES_USER:?set ADMIN_POSTGRES_USER}"
+      ADMIN_POSTGRES_PASSWORD: "${ADMIN_POSTGRES_PASSWORD:?set ADMIN_POSTGRES_PASSWORD}"
+      ADMIN_POSTGRES_DB: "${ADMIN_POSTGRES_DB:-vpn_admin}"
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./postgres/initdb/10-create-admin.sh:/docker-entrypoint-initdb.d/10-create-admin.sh:ro
     ports:
       - "127.0.0.1:5432:5432"
     logging: *syslog-logging
@@ -99,9 +106,11 @@ services:
       APP_ENV: "${APP_ENV:-development}"
       PORT: "8080"
       DATABASE_URL: "${DATABASE_URL:?set DATABASE_URL}"
+      ADMIN_DATABASE_URL: "${ADMIN_DATABASE_URL:?set ADMIN_DATABASE_URL}"
       REDIS_URL: "redis://redis:6379"
       LOG_LEVEL: "info"
       JWT_SECRET: "${JWT_SECRET:?set JWT_SECRET}"
+      ADMIN_JWT_SECRET: "${ADMIN_JWT_SECRET:?set ADMIN_JWT_SECRET}"
       PAYMENT_PROVIDER: "${PAYMENT_PROVIDER:-stub}"
       PLATEGA_API_KEY: "${PLATEGA_API_KEY:-}"
       PLATEGA_ENDPOINT: "https://api.platega.io/v1"

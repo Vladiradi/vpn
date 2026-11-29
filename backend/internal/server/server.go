@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/vpn-project/backend/internal/admins"
 	"github.com/vpn-project/backend/internal/agentstream"
 	"github.com/vpn-project/backend/internal/auth"
 	"github.com/vpn-project/backend/internal/billing"
@@ -36,16 +37,39 @@ type Server struct {
 	publicSubHandler    *subscription.PublicHandler
 	trafficHandler      *traffic.Handler
 	agentWSHandler      *agentstream.Handler
-	authMW              func(http.Handler) http.Handler
+	userAuthMW          func(http.Handler) http.Handler
+	adminAuthMW         func(http.Handler) http.Handler
 	mux                 *http.ServeMux
 }
 
 // New creates a new Server instance with configured routes.
-func New(cfg *config.Config, st *storage.Storage, userRepo *users.Repository, offeringRepo *offerings.Repository, billingRepo *billing.Repository, nodeRepo *nodes.Repository, deviceRepo *devices.Repository, trafficRepo *traffic.Repository, tokenService *auth.TokenService, agentWS *agentstream.Handler, hub *agentstream.Hub) *Server {
+func New(
+	cfg *config.Config,
+	st *storage.Storage,
+	userRepo *users.Repository,
+	adminRepo *admins.Repository,
+	offeringRepo *offerings.Repository,
+	billingRepo *billing.Repository,
+	nodeRepo *nodes.Repository,
+	deviceRepo *devices.Repository,
+	trafficRepo *traffic.Repository,
+	userTokenService *auth.TokenService,
+	adminTokenService *auth.TokenService,
+	agentWS *agentstream.Handler,
+	hub *agentstream.Hub,
+) *Server {
 	s := &Server{
-		cfg:                 cfg,
-		storage:             st,
-		authHandler:         auth.NewHandler(cfg, userRepo, tokenService, auth.NewSessionRepository(st.Postgres.Pool)),
+		cfg:     cfg,
+		storage: st,
+		authHandler: auth.NewHandler(
+			cfg,
+			userRepo,
+			adminRepo,
+			userTokenService,
+			adminTokenService,
+			auth.NewSessionRepository(st.Postgres.Pool),
+			auth.NewSessionRepository(st.AdminPostgres.Pool),
+		),
 		userHandler:         users.NewHandler(userRepo, passwordHasher{}, deviceRepo, hub),
 		offeringHandler:     offerings.NewHandler(offeringRepo),
 		billingHandler:      billing.NewHandler(billingRepo, offeringRepo, deviceRepo, nodeRepo, hub, paymentsProvider(cfg)),
@@ -56,7 +80,8 @@ func New(cfg *config.Config, st *storage.Storage, userRepo *users.Repository, of
 		publicSubHandler:    subscription.NewPublicHandler(billingRepo, deviceRepo, nodeRepo),
 		trafficHandler:      traffic.NewHandler(trafficRepo),
 		agentWSHandler:      agentWS,
-		authMW:              middleware.Auth(tokenService, userRepo),
+		userAuthMW:          middleware.Auth(userTokenService, userRepo),
+		adminAuthMW:         middleware.Auth(adminTokenService, adminRepo),
 		mux:                 http.NewServeMux(),
 	}
 	s.routes()
@@ -67,91 +92,97 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/health", s.handleHealth)
 	s.mux.HandleFunc("/api/v1/info", s.handleInfo)
 
-	// Auth endpoints
+	// Customer and first-admin auth endpoints
 	s.mux.HandleFunc("/api/v1/auth/register", s.authHandler.Register)
 	s.mux.HandleFunc("/api/v1/auth/login", s.authHandler.Login)
 	s.mux.HandleFunc("/api/v1/auth/google", s.authHandler.GoogleLogin)
 	s.mux.HandleFunc("/api/v1/auth/telegram", s.authHandler.TelegramLogin)
 	s.mux.HandleFunc("/api/v1/auth/refresh", s.authHandler.Refresh)
 	s.mux.HandleFunc("/api/v1/auth/logout", s.authHandler.Logout)
+	s.mux.HandleFunc("/api/v1/auth/admin/login", s.authHandler.AdminLogin)
+	s.mux.HandleFunc("/api/v1/auth/admin/refresh", s.authHandler.AdminRefresh)
+	s.mux.HandleFunc("/api/v1/auth/admin/logout", s.authHandler.AdminLogout)
 
 	// Agent websocket endpoint (authenticated by node token, not JWT)
 	s.mux.Handle("/api/v1/nodes/stream", s.agentWSHandler)
 
-	// Admin-only routes
-	adminDashboard := s.authMW(middleware.AdminOnly(http.HandlerFunc(s.handleAdminDashboard)))
+	// Admin identity and dashboard
+	adminMeHandler := s.adminAuthMW(middleware.AdminOnly(http.HandlerFunc(s.handleAdminMe)))
+	s.mux.Handle("/api/v1/admin/me", adminMeHandler)
+
+	adminDashboard := s.adminAuthMW(middleware.AdminOnly(http.HandlerFunc(s.handleAdminDashboard)))
 	s.mux.Handle("/api/v1/admin/dashboard", adminDashboard)
 
 	// Traffic stats (admin only)
-	s.trafficHandler.RegisterRoutes(s.mux, s.authMW)
+	s.trafficHandler.RegisterRoutes(s.mux, s.adminAuthMW)
 
 	// Node management (admin only)
-	nodesHandler := s.authMW(middleware.AdminOnly(http.HandlerFunc(s.handleNodes)))
+	nodesHandler := s.adminAuthMW(middleware.AdminOnly(http.HandlerFunc(s.handleNodes)))
 	s.mux.Handle("/api/v1/nodes", nodesHandler)
 
-	nodeByIDHandler := s.authMW(middleware.AdminOnly(http.HandlerFunc(s.handleNodeByID)))
+	nodeByIDHandler := s.adminAuthMW(middleware.AdminOnly(http.HandlerFunc(s.handleNodeByID)))
 	s.mux.Handle("/api/v1/nodes/{id}", nodeByIDHandler)
 
-	nodeConfigHandler := s.authMW(middleware.AdminOnly(http.HandlerFunc(s.nodeHandler.UpdateConfig)))
+	nodeConfigHandler := s.adminAuthMW(middleware.AdminOnly(http.HandlerFunc(s.nodeHandler.UpdateConfig)))
 	s.mux.Handle("/api/v1/nodes/{id}/config", nodeConfigHandler)
 
 	// User management (admin only)
-	usersHandler := s.authMW(middleware.AdminOnly(http.HandlerFunc(s.handleUsers)))
+	usersHandler := s.adminAuthMW(middleware.AdminOnly(http.HandlerFunc(s.handleUsers)))
 	s.mux.Handle("/api/v1/users", usersHandler)
 
-	userByIDHandler := s.authMW(middleware.AdminOnly(http.HandlerFunc(s.handleUserByID)))
+	userByIDHandler := s.adminAuthMW(middleware.AdminOnly(http.HandlerFunc(s.handleUserByID)))
 	s.mux.Handle("/api/v1/users/{id}", userByIDHandler)
 
-	userStatusHandler := s.authMW(middleware.AdminOnly(http.HandlerFunc(s.userHandler.SetStatus)))
+	userStatusHandler := s.adminAuthMW(middleware.AdminOnly(http.HandlerFunc(s.userHandler.SetStatus)))
 	s.mux.Handle("/api/v1/users/{id}/status", userStatusHandler)
 
-	adminDeviceHandler := s.authMW(middleware.AdminOnly(http.HandlerFunc(s.deviceHandler.CreateForUser)))
+	adminDeviceHandler := s.adminAuthMW(middleware.AdminOnly(http.HandlerFunc(s.deviceHandler.CreateForUser)))
 	s.mux.Handle("/api/v1/users/{id}/devices", adminDeviceHandler)
 
 	// Plans (public list + admin CRUD)
-	plansHandler := s.authMW(middleware.AdminOnly(http.HandlerFunc(s.handleOfferings)))
+	plansHandler := s.adminAuthMW(middleware.AdminOnly(http.HandlerFunc(s.handleOfferings)))
 	s.mux.Handle("/api/v1/offerings", plansHandler)
 
-	planByIDHandler := s.authMW(middleware.AdminOnly(http.HandlerFunc(s.handleOfferingByID)))
+	planByIDHandler := s.adminAuthMW(middleware.AdminOnly(http.HandlerFunc(s.handleOfferingByID)))
 	s.mux.Handle("/api/v1/offerings/{id}", planByIDHandler)
 
-	// User routes (authenticated)
-	meHandler := s.authMW(http.HandlerFunc(s.handleMe))
+	// Customer routes (authenticated)
+	meHandler := s.userAuthMW(http.HandlerFunc(s.handleMe))
 	s.mux.Handle("/api/v1/me", meHandler)
 
-	myDevicesHandler := s.authMW(http.HandlerFunc(s.handleMyDevices))
+	myDevicesHandler := s.userAuthMW(http.HandlerFunc(s.handleMyDevices))
 	s.mux.Handle("/api/v1/me/devices", myDevicesHandler)
 
-	myDeviceRevokeHandler := s.authMW(http.HandlerFunc(s.deviceHandler.RevokeForMe))
+	myDeviceRevokeHandler := s.userAuthMW(http.HandlerFunc(s.deviceHandler.RevokeForMe))
 	s.mux.Handle("/api/v1/me/devices/{id}", myDeviceRevokeHandler)
 
-	myDeviceConfigHandler := s.authMW(http.HandlerFunc(s.subscriptionHandler.GetConfig))
+	myDeviceConfigHandler := s.userAuthMW(http.HandlerFunc(s.subscriptionHandler.GetConfig))
 	s.mux.Handle("/api/v1/me/devices/{id}/config", myDeviceConfigHandler)
 
-	myDeviceQRHandler := s.authMW(http.HandlerFunc(s.subscriptionHandler.GetQR))
+	myDeviceQRHandler := s.userAuthMW(http.HandlerFunc(s.subscriptionHandler.GetQR))
 	s.mux.Handle("/api/v1/me/devices/{id}/qr", myDeviceQRHandler)
 
-	myDeviceFileHandler := s.authMW(http.HandlerFunc(s.subscriptionHandler.GetFile))
+	myDeviceFileHandler := s.userAuthMW(http.HandlerFunc(s.subscriptionHandler.GetFile))
 	s.mux.Handle("/api/v1/me/devices/{id}/file", myDeviceFileHandler)
 
 	// Public active plans list (no auth required)
 	s.mux.HandleFunc("/api/v1/public/offerings", s.offeringHandler.List)
 
-	// Subscriptions (user)
-	mySubscriptionsHandler := s.authMW(http.HandlerFunc(s.handleMySubscriptions))
+	// Subscriptions (customer)
+	mySubscriptionsHandler := s.userAuthMW(http.HandlerFunc(s.handleMySubscriptions))
 	s.mux.Handle("/api/v1/subscriptions", mySubscriptionsHandler)
 
-	mySubscriptionByIDHandler := s.authMW(http.HandlerFunc(s.handleSubscriptionByID))
+	mySubscriptionByIDHandler := s.userAuthMW(http.HandlerFunc(s.handleSubscriptionByID))
 	s.mux.Handle("/api/v1/subscriptions/{id}", mySubscriptionByIDHandler)
 
-	paySubscriptionHandler := s.authMW(http.HandlerFunc(s.billingHandler.Pay))
+	paySubscriptionHandler := s.userAuthMW(http.HandlerFunc(s.billingHandler.Pay))
 	s.mux.Handle("/api/v1/subscriptions/{id}/pay", paySubscriptionHandler)
 
 	// Subscriptions (admin)
-	allSubscriptionsHandler := s.authMW(middleware.AdminOnly(http.HandlerFunc(s.billingHandler.ListAll)))
+	allSubscriptionsHandler := s.adminAuthMW(middleware.AdminOnly(http.HandlerFunc(s.billingHandler.ListAll)))
 	s.mux.Handle("/api/v1/admin/subscriptions", allSubscriptionsHandler)
 
-	adminActivateSubscriptionHandler := s.authMW(middleware.AdminOnly(http.HandlerFunc(s.billingHandler.AdminActivate)))
+	adminActivateSubscriptionHandler := s.adminAuthMW(middleware.AdminOnly(http.HandlerFunc(s.billingHandler.AdminActivate)))
 	s.mux.Handle("/api/v1/admin/subscriptions/{id}/activate", adminActivateSubscriptionHandler)
 
 	// Client apps (public)
@@ -208,6 +239,25 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	claims, ok := middleware.UserFromContext(r.Context())
+	if !ok {
+		respondError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	respondJSON(w, http.StatusOK, map[string]any{
+		"user_id": claims.UserID,
+		"email":   claims.Email,
+		"role":    claims.Role,
+	})
+}
+
+func (s *Server) handleAdminMe(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return

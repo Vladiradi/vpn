@@ -2,7 +2,10 @@ package users
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -37,5 +40,34 @@ func TestRevokeVPNAccessPushesEveryAffectedNode(t *testing.T) {
 	}
 	if !reflect.DeepEqual(pusher.nodeIDs, []string{"node-fi", "node-de"}) {
 		t.Fatalf("pushed nodes = %v", pusher.nodeIDs)
+	}
+}
+
+func TestCreateRejectsAdminRole(t *testing.T) {
+	handler := &Handler{}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/users", strings.NewReader(
+		`{"email":"admin@example.com","password":"long-enough-password","role":"admin"}`,
+	))
+	res := httptest.NewRecorder()
+
+	handler.Create(res, req)
+
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", res.Code, http.StatusBadRequest)
+	}
+}
+
+func TestUpdateRejectsAdminRole(t *testing.T) {
+	handler := &Handler{}
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/users/user-id", strings.NewReader(
+		`{"email":"admin@example.com","role":"admin"}`,
+	))
+	req.SetPathValue("id", "user-id")
+	res := httptest.NewRecorder()
+
+	handler.Update(res, req)
+
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", res.Code, http.StatusBadRequest)
 	}
 }

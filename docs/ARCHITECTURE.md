@@ -2,6 +2,8 @@
 
 Этот документ описывает фактическое состояние рабочего дерева: реализованные пути в коде и поставляемые конфигурации. `PLAN.md`, `REALIZATION.md` и `TARGET_ARCHITECTURE.md` описывают замысел и целевое состояние; здесь они не используются как доказательство готовности.
 
+> **Локальный статус Step 2: критерии завершены.** Два storage-пула, admin repository/migrations, раздельные token services/session stores, auth routes, Admin UI и настройки Compose подключены. Fresh/legacy `MigratePanel`, идемпотентность и migration edge cases прошли на loopback PostgreSQL; `go test -race ./...` и `go vet ./...` проходят. Локальный `vpn-step0` обновлён in place с сохранением volumes и UUID, restore обеих БД и admin UI/API flows проверены. Стек остаётся запущенным. Реальные VPS не изменялись, поэтому локальная проверка не является production rollout.
+
 ## 1. Краткое резюме и статус MVP
 
 Система состоит из **модульного Go-монолита `panel-api`**, отдельного процесса **`node-agent`**, двух независимых **Next.js UI** и VPN-нод на **XRay**. Панель управляет пользователями, тарифами, подписками, устройствами и желаемой конфигурацией нод. Агент получает эту конфигурацию и применяет её к локальному XRay.
@@ -48,6 +50,35 @@ Redis сейчас **не хранит сессии, не является ке�
 
 Agent Hub — in-memory map `node_id -> WebSocket` внутри одного `panel-api`. Поэтому **без дополнительной распределённой обвязки панель одноэкземплярная**: реплика, принявшая HTTP-запрос, не видит WS-подключения к другой реплике. In-memory rate limiter также имеет только процессную область действия.
 
+### 2.5. Step 2: две БД и независимая auth-модель
+
+**Storage и credentials.** `storage.Storage` описывает `Postgres` как pool для `vpn_service` и `AdminPostgres` для `vpn_admin`; `New`, `Close` и `Ping` работают с обоими pool. `config.Config` связывает `ServiceDatabaseURL` с `DATABASE_URL`, а `AdminDatabaseURL` — с `ADMIN_DATABASE_URL`; production validation требует разные DSN, нестандартные DB credentials, разные достаточно длинные `JWT_SECRET`/`ADMIN_JWT_SECRET`. `cmd/panel` передаёт оба DSN в `MigratePanel` и затем создаёт оба pool. В Compose роли и пароли PostgreSQL также задаются раздельно через `POSTGRES_*` и `ADMIN_POSTGRES_*`.
+
+**Admin identity и sessions.** `admins.Repository` реализует `Create`, `GetByEmail`, `GetByID`, `Exists` и `GetAuthIdentity` поверх таблицы `admins`. В `migrations-admin/001_admin.up.sql` создаются:
+
+- `admins`;
+- `auth_sessions` с `user_id REFERENCES admins(id)` — именно `auth_sessions` в admin БД, чтобы общий `auth.SessionRepository` мог быть создан отдельно для admin и customer pool без смены SQL;
+- `admin_audit_log` с внутренним FK `actor_admin_id → admins.id`, но без FK из `target_id` в service-сущности.
+
+Customer `users`/`auth_sessions` и прежний customer `audit_log` остаются в service БД. Cross-database FK отсутствуют.
+
+**JWT и HTTP.** `NewTokenService` выдаёт customer HS256 JWT с issuer/audience `vpn-user`, а `NewAdminTokenService` — admin JWT с issuer/audience `vpn-admin`; access/refresh типы проверяются независимо. `auth.Handler` имеет отдельные зависимости и session stores для двух контуров, а методы `AdminLogin`, `AdminRefresh` и `AdminLogout` работают только с admin repository/token service. Admin UI уже вызывает:
+
+```text
+POST /api/v1/auth/admin/login
+POST /api/v1/auth/admin/refresh
+POST /api/v1/auth/admin/logout
+GET  /api/v1/admin/me
+```
+
+Customer UI сохраняет `/api/v1/auth/login`, `/google`, `/telegram`, `/refresh`, `/logout`. Регистрация первого администратора остаётся на `/api/v1/auth/register`. Все четыре admin endpoint выше зарегистрированы в `server.routes`: auth handlers публичны, а `/admin/me` защищён `adminAuthMW` + `AdminOnly`. `server.New` создаёт `adminAuthMW` с `NewAdminTokenService`/`admins.Repository` и admin session store на `AdminPostgres`; customer routes используют независимые `userAuthMW`, customer token service и session store.
+
+**Порядок миграции.** `storage.MigratePanel(adminDSN, serviceDSN)` требует оба DSN и выполняет: admin migrations → service migrations до версии 8 → копирование legacy admins, их sessions и audit в admin БД → полный `MigrateUp(serviceDSN)` до версии 9. Только после этого `009_split_admin_identity.up.sql` удаляет admin-записи из service БД и ограничивает `users.role='user'`. Повторное копирование использует upsert по `id`; customer-записи и VPN UUID сохраняются. Прямой запуск service `MigrateUp` вместо `MigratePanel` на legacy-данных небезопасен, поскольку пропускает копирование.
+
+До destructive 009 Step 2 блокирует OAuth-only legacy admin без `password_hash`: сначала пароль устанавливается через контролируемый recovery с проверкой владения учётной записью, поскольку customer OAuth/Telegram login не даёт доступа к новому admin-контуру. Step 2 также блокирует admin, владеющего `devices`, `subscriptions` или `legacy_subscriptions`: ресурсы предварительно явно переназначаются customer либо осознанно удаляются отдельной операцией. Миграция не должна молча удалять их, в том числе через `ON DELETE CASCADE`.
+
+После upgrade требуется повторная аутентификация всех пользователей и администраторов: старые access/refresh JWT с issuer/audience `vpn-panel` не проходят проверку `vpn-user`/`vpn-admin`. Скопированные admin sessions сохраняют refresh-token hashes, expiry, `revoked_at` и `replaced_by` для истории ротации/отзыва, но не обеспечивают old-token compatibility; старый refresh token не принимается.
+
 ## 3. Общая схема
 
 Стрелки показывают логические направления запросов. В production WS агента и HTTPS API проходят через NPM; VPN-трафик идёт отдельно на публичный IP VPN VPS. Сплошные толстые стрелки обозначают VPN data path, пунктирные — управление агентом и вспомогательные связи.
@@ -63,7 +94,11 @@ flowchart LR
         UserUI["User UI<br/>Next.js"]
         AdminUI["Admin UI<br/>Next.js"]
         Panel["panel-api<br/>Go-монолит + Agent Hub"]
-        PG[("PostgreSQL<br/>источник истины")]
+        PG[("PostgreSQL 16<br/>один instance")]
+        ADB[("vpn_admin<br/>admins, sessions, audit")]
+        SDB[("vpn_service<br/>customers и VPN domain")]
+        PG --- ADB
+        PG --- SDB
         Redis[("Redis<br/>только PING")]
     end
 
@@ -84,7 +119,8 @@ flowchart LR
     UserUI -.->|"опциональный Next.js rewrite /api"| Panel
     AdminUI -.->|"опциональный Next.js rewrite /api"| Panel
 
-    Panel -->|"SQL: доменные данные, refresh-сессии, трафик"| PG
+    Panel -->|"Admin pool: identity, sessions, audit"| ADB
+    Panel -->|"Service pool: доменные данные, customer sessions, трафик"| SDB
     Panel -->|"PING при старте и /health"| Redis
 
     Agent -.->|"исходящий WS/WSS: hello, heartbeat, stats"| Panel
@@ -166,13 +202,13 @@ flowchart LR
 | `panel-api` | HTTP API, RBAC, миграции, доменные транзакции, генерация доступов, Agent Hub, maintenance | Go; `go.mod` — 1.25.0, Docker builder — Go 1.27; `net/http`, pgx, gorilla/websocket, golang-jwt, distroless runtime |
 | `node-agent` | WS reconnect, hello/heartbeat/stats, запись конфига, restart XRay | Отдельный `cmd/agent`; Docker API через socket; локальный `/health` на 8081 не проверяет состояние XRay или WS |
 | User UI | Вход, выбор offering, stub-оплата, кабинет, отображение доступов | Next.js 16.3.4, React 19.2.8, TypeScript, App Router, TanStack Query, Zustand, Tailwind 4 |
-| Admin UI | Пользователи, ноды, offerings, подписки, трафик | Тот же отдельный Next.js-стек; полномочия всё равно проверяются на backend |
-| PostgreSQL | Пользователи, refresh-сессии, тарифы, подписки, устройства, ноды, статистика | PostgreSQL 16 в Compose; pgx pool; миграции embedded и запускаются при старте панели |
+| Admin UI | Пользователи, ноды, offerings, подписки, трафик | Отдельный Next.js-стек; использует admin auth/me endpoints, защищённые отдельной backend middleware |
+| PostgreSQL | `vpn_service`: customers и VPN domain; `vpn_admin`: admins, sessions, audit | PostgreSQL 16; два pgx pool и embedded migration sets; `cmd/panel` запускает `MigratePanel` для обеих БД |
 | Redis | Техническая зависимость запуска и health | Redis 7; доменных операций чтения/записи в коде нет |
 | NPM | Внешний HTTP/HTTPS ingress и WebSocket upgrade | Nginx Proxy Manager, ручная настройка Proxy Hosts и Let's Encrypt |
 | XRay | VLESS + REALITY inbound и исходящий freedom | TCP/443, локальный StatsService на 127.0.0.1:10085, полный конфиг генерируется панелью |
 | decoy-site | Fallback для не-VLESS подключений | Nginx на VPN VPS; XRay fallback настроен на HTTP/80, контент сайта не реализован |
-| log-server / backup | Локальные эксплуатационные файлы | syslog + logrotate в named volume; `pg_dump` в named volume на control VPS, retention 7 копий |
+| log-server / backup | Локальные эксплуатационные файлы | syslog + logrotate; Compose настраивает раздельные `pg_dump` для `vpn_service` и `vpn_admin`, по 7 копий на БД |
 
 Dockerfiles UI используют Node 20 и Next.js standalone output. Backend runtime — distroless nonroot, но это не устраняет привилегии, которые агент получает через Docker socket на VPN-хосте.
 
@@ -284,11 +320,11 @@ sequenceDiagram
 
 ## 6. Основные сущности
 
-Ниже компактная рабочая модель; перечислены не все служебные поля.
+Ниже компактная модель **`vpn_service`**; перечислены не все служебные поля. После service 009 `USERS.role` ограничен значением `user`. Admin `admins`, admin-side `auth_sessions` и `admin_audit_log` физически находятся в `vpn_admin` и не связаны с этой ER-диаграммой cross-database FK; их схема приведена в разделе 2.5.
 
 ```mermaid
 erDiagram
-    USERS ||--o{ AUTH_SESSIONS : "имеет"
+    USERS ||--o{ AUTH_SESSIONS : "customer sessions"
     USERS ||--o{ SUBSCRIPTIONS : "оформляет"
     USERS ||--o{ DEVICES : "владеет"
     OFFERINGS ||--o{ SUBSCRIPTIONS : "используется в"
@@ -360,8 +396,8 @@ erDiagram
 - `devices.uuid` одновременно идентифицирует VLESS client в XRay и статистику устройства.
 - `subscription_token` — случайный bearer-секрет публичной ссылки; в БД он хранится в открытом виде, в отличие от хешей refresh- и node-токенов.
 - Отдельных таблиц платежей, invoice, webhook events и provider payment ID нет.
-- `auth_sessions.refresh_token_hash` поддерживает ротацию и отзыв; Redis в этом не участвует.
-- `audit_log` создаётся начальной миграцией, но текущий backend не записывает в него события: полноценного аудита действий нет.
+- Обе `auth_sessions` (customer в `vpn_service`, admin в `vpn_admin`) хранят SHA-256-хеш refresh token и поддерживают ротацию/отзыв через отдельные экземпляры общего repository; Redis в этом не участвует.
+- Service `audit_log` и admin `admin_audit_log` создаются миграциями, но текущий backend не записывает в них события: полноценного аудита действий нет.
 
 ## 7. Развёртывание
 
@@ -369,9 +405,21 @@ erDiagram
 
 `deploy/docker-compose.control.yml` поднимает `panel-api`, PostgreSQL, Redis, оба UI, NPM, log-server и backup в общей bridge-сети. Порты PostgreSQL, Redis, panel и UI опубликованы только на `127.0.0.1`; NPM публикует 80, 443 и 81 на внешних интерфейсах.
 
-При старте панель сначала применяет миграции, затем требует доступные PostgreSQL и Redis. `/health` также проверяет оба хранилища. Данные PostgreSQL, сертификаты/NPM, логи и backup находятся в Docker named volumes.
+При старте панель вызывает `MigratePanel(ADMIN_DATABASE_URL, DATABASE_URL)`, затем создаёт оба PostgreSQL pool и требует доступный Redis. `/health` через `Storage.Ping` проверяет service PostgreSQL, admin PostgreSQL и Redis. Данные PostgreSQL, сертификаты/NPM, логи и backup находятся в Docker named volumes.
 
-Backup делает `pg_dump` при запуске контейнера и далее по cron, по умолчанию ежедневно в 03:00, и хранит семь последних копий. **Backup локален на том же control VPS**, без S3 или другого внешнего хранилища.
+На новом пустом `pgdata` официальный entrypoint создаёт service role/БД из `POSTGRES_*`, а смонтированный `deploy/postgres/initdb/10-create-admin.sh` — отдельные admin role/БД из `ADMIN_POSTGRES_*`. **На существующем volume initdb автоматически не выполняется.** До запуска обновлённой панели нужно однократно запустить тот же скрипт вручную, оставив `POSTGRES_USER`/`POSTGRES_DB` на существующие legacy role/БД: скрипт использует эти значения для подключения к `psql`.
+
+```bash
+cd deploy
+# POSTGRES_USER/POSTGRES_DB всё ещё указывают на существующие legacy role/БД.
+docker compose -f docker-compose.control.yml up -d postgres
+docker compose -f docker-compose.control.yml exec postgres \
+  sh /docker-entrypoint-initdb.d/10-create-admin.sh
+```
+
+Скрипт идемпотентен по имени admin role/БД и не меняет существующие пароли. На существующем volume смена service `POSTGRES_USER`/`POSTGRES_DB` на `vpn_service` ничего не переименовывает и не создаёт service role/БД. Если существующая БД называется `vpn`, это имя сохраняется в `POSTGRES_DB` и `DATABASE_URL`; переименование выполняется только отдельной процедурой. Initdb создаёт admin role/БД и дополняет, а не заменяет `MigratePanel`. Полный `up -d` выполняется после настройки обоих DSN на существующие БД и соблюдения предусловий из раздела 2.5. Локальный `vpn-step0` обновлён in place с сохранением volumes и остаётся запущенным; реальные VPS не изменялись.
+
+Backup делает независимые `pg_dump` для `vpn_service` и `vpn_admin` при запуске контейнера и далее по cron, по умолчанию ежедневно в 03:00, и хранит по семь последних копий каждой БД. **Backup локален на том же control VPS**, без S3 или другого внешнего хранилища. Restore обеих новых dumps проверен через `BACKUP_SOURCE=service|admin`: каждый backup восстановлен в отдельную пустую БД, число строк и версии схем совпали с источниками.
 
 ### 7.2. Docker Compose: VPN node
 
@@ -393,14 +441,14 @@ VPN demo объединяет agent и XRay в один Pod с `hostNetwork`, `h
 ## 8. Security и trust boundaries
 
 - **Внешняя граница:** предполагается TLS termination на NPM и WSS для агента. Внутри Compose панель принимает обычный HTTP/WS, поэтому безопасность зависит от правильной маршрутизации и изоляции сети.
-- **Пользователи и администраторы:** JWT HS256, access TTL 15 минут, refresh TTL 7 дней. Middleware проверяет тип токена и каждый раз загружает актуальные role/status пользователя из PostgreSQL. Admin-only проверки выполняются на backend.
-- **Refresh:** ротация и logout отзывают серверную сессию по SHA-256-хешу токена. Однако UI сохраняет access и refresh через Zustand `persist` в browser storage, а не в HttpOnly-cookie; это увеличивает последствия XSS.
-- **Первичный доступ:** `/auth/register` создаёт только первого администратора; последующих пользователей создаёт администратор или OAuth/Telegram flow. Для auth POST включён процессный fixed-window limit 10 запросов в минуту на IP, размер HTTP body ограничен 1 MiB.
+- **Пользователи и администраторы:** оба контура используют HS256, access TTL 15 минут и refresh TTL 7 дней, но issuer/audience и secrets различаются: `vpn-user`/`JWT_SECRET` и `vpn-admin`/`ADMIN_JWT_SECRET`. `userAuthMW` и `adminAuthMW` проверяют тип/issuer/audience токена и каждый раз загружают актуальные status/role из соответствующей БД; customer token не принимается admin middleware и наоборот. Admin-only проверки выполняются на backend.
+- **Refresh:** ротация и logout отзывают серверную сессию по SHA-256-хешу токена в соответствующей `auth_sessions`: customer в `vpn_service`, admin в `vpn_admin`. UI сохраняют access и refresh через Zustand `persist` в browser storage, а не в HttpOnly-cookie; это увеличивает последствия XSS.
+- **Первичный доступ:** `/api/v1/auth/register` создаёт только первого администратора в `vpn_admin`; последующих customers создаёт администратор или OAuth/Telegram flow в `vpn_service`. Для auth POST включён процессный fixed-window limit 10 запросов в минуту на IP, размер HTTP body ограничен 1 MiB.
 - **Агент:** аутентифицируется отдельным node token в первом `hello`, а не пользовательским JWT. Для защиты токена и REALITY private key внешний канал должен быть WSS.
 - **Публичная подписка:** владение `/sub/{token}` достаточно для получения VLESS UUID и параметров подключения. Ссылку нужно считать секретом; механизма её ротации в API нет.
-- **PostgreSQL:** содержит REALITY private keys, subscription tokens, хеши refresh/node-токенов и учётные данные пользователей. Компрометация БД затрагивает как control plane, так и выданные VPN-доступы.
+- **PostgreSQL:** `vpn_service` содержит REALITY private keys, subscription tokens, customer refresh/node-token hashes; `vpn_admin` — password hashes и admin refresh sessions. Разные DB roles ограничивают доступ приложения, но обе БД находятся на одном PostgreSQL-хосте: его компрометация затрагивает оба контура.
 - **VPN-хост:** Docker socket у агента — граница высокого доверия к панели и процессу агента; host network у XRay и decoy увеличивает последствия компрометации контейнера.
-- **Секреты примеров:** Compose требует задать PostgreSQL/JWT secrets через `.env`; Minikube содержит явно development credentials и payment stub. Проверка production-конфига отклоняет известные небезопасные значения только при `APP_ENV=production`; сама по себе она не создаёт секреты, политики доступа или TLS.
+- **Секреты примеров:** Compose требует отдельные service/admin PostgreSQL и JWT secrets через `.env`; production validation проверяет оба JWT secret, различие DSN/secrets и отсутствие default DB credentials. Minikube содержит явно development credentials и payment stub. Эти проверки сами по себе не создают секреты, политики доступа или TLS.
 
 ## 9. Приоритетные ограничения production readiness
 

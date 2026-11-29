@@ -12,7 +12,10 @@ ENV RETAIN_COUNT=7
 ENV SCHEDULE="0 3 * * *"
 ENV PGPASSWORD=""
 ENV PGHOST="postgres"
-ENV PGUSER="vpn"
-ENV PGDATABASE="vpn"
+ENV PGUSER="vpn_service"
+ENV PGDATABASE="vpn_service"
+ENV ADMIN_PGPASSWORD=""
+ENV ADMIN_PGUSER="vpn_admin"
+ENV ADMIN_PGDATABASE="vpn_admin"
 
 CMD ["/backup/run.sh"]

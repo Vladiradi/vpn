@@ -1,6 +1,8 @@
 # Целевая архитектура VPN-сервиса
 
 > Статус: предложение для поэтапной реализации. Документ составлен по исходному коду репозитория; состояние действующих VPS и production-конфигурации не проверялось.
+>
+> Актуализация Step 2: **локальные критерии завершены**. Loopback PostgreSQL integration, блокировки edge cases, `go test -race ./...` и `go vet ./...` прошли. Локальный `vpn-step0` обновлён in place с сохранением volumes; схемы service 9/admin 1, раздельная auth, UI login, refresh/logout и восстановление обоих backups проверены. Стек остаётся запущенным. Реальные VPS не изменялись; подробности приведены в разделе 14.
 
 ## 1. Цель
 
@@ -39,7 +41,7 @@
 | Область | Сейчас в репозитории | Целевое состояние |
 |---|---|---|
 | Панель | Отдельные admin/user frontend и один API | Один домен; постепенно один `panel-web` с `/admin` и `/app` |
-| Базы | Одна БД `vpn`, общая таблица `users` с ролью | `vpn_admin` и `vpn_service`, разные пулы, миграции и учётные данные |
+| Базы | `vpn_admin`/`vpn_service`, отдельные pool/DSN/миграции и composition root; локальный Step 2 завершён, включая in-place upgrade `vpn-step0` и restore обеих БД | Контролируемый rollout того же контура на реальные VPS после inventory и backup; реальные VPS пока не изменены |
 | Нода | `node-agent`, `xray`, `decoy-site`, `log-server` | `vpn-node` (agent + XRay) и `decoy-site`; логи в stdout с ротацией Docker |
 | Управление XRay | Агент монтирует Docker socket и перезапускает контейнер | Агент управляет XRay как дочерним процессом внутри `vpn-node` |
 | Страны | `FindByCountry` игнорирует страну | Нода имеет страну/регион; выбор только среди включённых и online-нод нужной страны |
@@ -163,24 +165,32 @@ wss://panel.example.com/api/v1/nodes/stream — подключение node-agen
 
 ```text
 admins
-  id, email, password_hash, status, created_at, updated_at
+  id, email, password_hash, status, totp_secret, created_at, updated_at
 
-admin_sessions
-  id, admin_id, refresh_token_hash, expires_at, revoked_at, created_at
+auth_sessions                 -- физическое имя сохранено и в admin БД
+  id, user_id, refresh_token_hash, expires_at,
+  created_at, revoked_at, replaced_by
+  user_id -> admins.id         -- FK только внутри vpn_admin
 
 admin_audit_log
   id, actor_admin_id, action, target_type, target_id, payload_json, created_at
+  actor_admin_id -> admins.id  -- FK только внутри vpn_admin
 ```
 
-Между базами не должно быть внешних ключей. `target_id` в audit — обычный UUID без cross-database FK.
+Таблица намеренно называется `auth_sessions`, а не `admin_sessions`: общий `auth.SessionRepository` создаётся дважды, с customer pool и с admin pool, и без изменений работает с одинаковой схемой сессий в обеих БД. Между базами не должно быть внешних ключей. `target_id` в `admin_audit_log` — обычный UUID без FK к сущности из `vpn_service`.
 
 ### 5.2. `vpn_service`
 
 Пользователи и всё, что необходимо для предоставления VPN:
 
 ```text
-users
+users                        -- после service 009 только role = 'user'
   id, email, status, created_at, updated_at
+
+auth_sessions                -- customer refresh sessions
+  id, user_id, refresh_token_hash, expires_at,
+  created_at, revoked_at, replaced_by
+  user_id -> users.id         -- FK только внутри vpn_service
 
 oauth_identities
   id, user_id, provider, provider_subject, created_at
@@ -244,6 +254,40 @@ AND нода и маршрут включены
 ```
 
 При изменении любого условия панель обязана увеличить revision конфигурации и удалить UUID из XRay после синхронизации.
+
+### 5.4. Упорядоченная миграция Step 2
+
+Единая точка безопасного обновления — `storage.MigratePanel(adminDSN, serviceDSN)`; оба DSN обязательны и должны указывать на разные БД. Порядок операций зафиксирован в коде:
+
+1. `MigrateAdminUp(adminDSN)` применяет независимый набор `migrations-admin` (версия 1) и создаёт `admins`, `auth_sessions`, `admin_audit_log`.
+2. `MigrateServiceToVersion8(serviceDSN)` доводит legacy service БД только до границы копирования — версии 8, но не применяет 009 раньше времени.
+3. В repeatable-read snapshot service БД и транзакции admin БД последовательно копируются `users WHERE role='admin'` → `admins`, их `auth_sessions` и их записи `audit_log` → `admin_audit_log`. `ON CONFLICT (id) DO UPDATE` делает повторный запуск идемпотентным.
+4. Только после commit в admin БД `MigrateUp(serviceDSN)` применяет остальные service-миграции. Итоговая service-версия — **9**. `009_split_admin_identity.up.sql` удаляет из service БД admin identities, их sessions и audit, затем ограничивает `users_role_check` значением `user`; customer users/sessions/audit и VPN UUID не затрагиваются.
+
+До destructive 009 обязательны две предварительные проверки legacy admin-записей:
+
+- OAuth-only admin без `password_hash` блокирует Step 2. Сначала нужно установить пароль через контролируемую процедуру восстановления с проверкой владения учётной записью; customer OAuth/Telegram endpoints не предоставляют admin-доступ и не заменяют recovery.
+- Admin, владеющий строками в `devices`, `subscriptions` или `legacy_subscriptions`, блокирует Step 2. Эти ресурсы необходимо явно переназначить выбранному customer либо осознанно удалить отдельной контролируемой операцией. Миграция не должна молча удалять их напрямую или через `ON DELETE CASCADE`.
+
+После устранения причины блокировки `MigratePanel` запускается повторно. Нельзя запускать `MigrateUp(serviceDSN)` напрямую на legacy БД с администраторами: это пропустит копирование, а 009 удалит admin-записи. Down-миграция 009 лишь снова разрешает роль `admin`; она не возвращает удалённые строки в service БД — они остаются в `vpn_admin`.
+
+Разделение audience намеренно делает старые `vpn-panel` access/refresh JWT несовместимыми с новыми `vpn-user`/`vpn-admin`: после upgrade все пользователи и администраторы проходят аутентификацию заново. Копирование admin `auth_sessions` сохраняет refresh-token hashes, expiry и rotation/revocation metadata (`revoked_at`, `replaced_by`), но не делает старые refresh tokens пригодными для нового контура.
+
+### 5.5. Инициализация БД в Compose
+
+Compose использует независимые service credentials/DSN (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB=vpn_service`, `DATABASE_URL`) и admin credentials/DSN (`ADMIN_POSTGRES_USER`, `ADMIN_POSTGRES_PASSWORD`, `ADMIN_POSTGRES_DB=vpn_admin`, `ADMIN_DATABASE_URL`). JWT-секреты тоже раздельные: `JWT_SECRET` и `ADMIN_JWT_SECRET`. Значение `vpn_service` относится к новой установке; существующая service БД сохраняет своё имя до отдельной явной операции переименования.
+
+На **новом пустом** `pgdata` официальный PostgreSQL entrypoint создаёт service role/БД, после чего `deploy/postgres/initdb/10-create-admin.sh` создаёт отдельные admin role/БД. Каталог initdb выполняется **только для нового volume**. На существующем volume admin role/БД создаются однократно вручную тем же смонтированным скриптом. **До завершения этого запуска `POSTGRES_USER`/`POSTGRES_DB` должны по-прежнему идентифицировать существующие legacy role/БД**, поскольку скрипт подключается к ним через `psql`; предварительно менять их на `vpn_service` нельзя.
+
+```bash
+cd deploy
+# POSTGRES_USER/POSTGRES_DB всё ещё указывают на существующие legacy role/БД.
+docker compose -f docker-compose.control.yml up -d postgres
+docker compose -f docker-compose.control.yml exec postgres \
+  sh /docker-entrypoint-initdb.d/10-create-admin.sh
+```
+
+Скрипт идемпотентен по имени admin role/БД и не сбрасывает существующие пароли. На существующем volume смена service `POSTGRES_USER`/`POSTGRES_DB` на `vpn_service` не переименовывает legacy-объекты и не создаёт service role/БД. Если рабочая БД называется `vpn`, `POSTGRES_DB=vpn` и `DATABASE_URL=.../vpn` сохраняются на время upgrade; initdb создаёт только admin role/БД и не заменяет `MigratePanel`. Полный `docker compose -f docker-compose.control.yml up -d` допустим только после настройки обоих DSN на существующие БД и выполнения предусловий раздела 5.4. Локальный `vpn-step0` обновлён in place с сохранением volumes и остаётся запущенным; реальные VPS не изменялись.
 
 ---
 
@@ -508,7 +552,7 @@ POST           /api/v1/admin/nodes/{id}/sync
 | Critical | Блокировка пользователя и истечение подписки не удаляют UUID из XRay | VPN продолжает работать после запрета |
 | Critical | В Compose заданы известные DB/JWT secrets | Компрометация при использовании как есть |
 | High | Нет первого config push после `hello` | Новая/переподключившаяся нода не получает актуальный список клиентов |
-| High | Refresh endpoint отсутствует; access/refresh JWT не различаются | Некорректная и небезопасная модель сессий |
+| High | Step 2 проверен локально, но на реальные VPS не развёртывался | Production rollout требует отдельных inventory, backup и контролируемого обновления; локальный результат не заменяет эту проверку |
 | High | `FindByCountry` игнорирует `countryCode` | Клиент FI/DE может попасть на произвольную online-ноду |
 | High | Агент принимает Docker socket и эффективно имеет root-контроль хоста | Компрометация agent = компрометация VPS |
 | High | `devices.updated_at` используется, но не создан миграцией | Ошибка привязки device к subscription |
@@ -611,14 +655,24 @@ Kubernetes не нужен для первого рабочего релиза, 
 
 ### Шаг 2. Разделить PostgreSQL на `vpn_admin` и `vpn_service`
 
-- Ввести `ADMIN_DATABASE_URL` и `SERVICE_DATABASE_URL`, два pool и независимые migration sets.
-- Вынести admin identity/session/audit из общей `users`.
-- Перенести существующих `role=admin` в `admins`, customers оставить в `vpn_service`.
-- Убрать cross-database FK.
+- Использовать service `DATABASE_URL` и отдельный `ADMIN_DATABASE_URL`, два pool, независимые migration sets и разные DB/JWT credentials.
+- Вынести admin identity/session/audit из общей `users`; обе БД имеют собственную `auth_sessions`, а общий `auth.SessionRepository` получает соответствующий pool.
+- Перенести существующих `role=admin` в `admins`, customers оставить в `vpn_service`; порядок `MigratePanel` и destructive 009 описаны в разделе 5.4.
+- Убрать cross-database FK, в том числе не связывать `admin_audit_log.target_id` с service-таблицами.
 - Обновить health checks, backup/restore и права DB users.
-- Не применять destructive migration к существующим данным.
+- Поддерживать реализованный wiring `config` → `MigratePanel` → repositories/token services → admin/customer HTTP routes и middleware; Admin UI использует `/api/v1/auth/admin/{login,refresh,logout}` и `/api/v1/admin/me`.
+- На существующем PostgreSQL volume вручную выполнить документированный init script до запуска обновлённой панели, пока `POSTGRES_USER`/`POSTGRES_DB` ещё идентифицируют legacy role/БД; initdb автоматически работает только на fresh volume. До destructive 009 устранить OAuth-only admins через controlled password recovery и явно переназначить/удалить admin-owned devices/subscriptions без silent deletion.
 
-**Готово, когда:** admin auth работает только с `vpn_admin`, customer/provisioning — с `vpn_service`, обе БД восстанавливаются из backup, существующие UUID сохранены.
+**Локальный статус: критерий Step 2 выполнен.** Проверки дали следующие результаты:
+
+- На loopback PostgreSQL прошли fresh/legacy `MigratePanel`, повторная миграция и идемпотентность, OAuth-only/admin-resource blocking, same-physical-DB detection и DSN со scheme `postgresql`.
+- `go test -race ./...` и `go vet ./...` прошли.
+- Существующий `vpn-step0` обновлён in place с сохранением volumes; service schema 9, admin schema 1. Admin UUID и customer UUID сохранены, стек остаётся запущенным.
+- Admin/customer passwords принимаются только соответствующим auth flow; cross-audience access отклоняется. Refresh rotation и logout прошли.
+- Playwright admin login и same-origin API requests прошли с нулём console errors.
+- Оба backup восстановлены в отдельные пустые БД; row counts и версии схем совпали с источниками.
+
+Admin auth работает только с `vpn_admin`, customer/provisioning — с `vpn_service`, обе БД восстанавливаются из backup, существующие UUID сохранены. Реальные VPS не изменялись и требуют отдельного production rollout после inventory/backup.
 
 ### Шаг 3. Сделать надёжную двухконтейнерную ноду
 

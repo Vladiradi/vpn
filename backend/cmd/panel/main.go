@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/vpn-project/backend/internal/admins"
 	"github.com/vpn-project/backend/internal/agentstream"
 	"github.com/vpn-project/backend/internal/auth"
 	"github.com/vpn-project/backend/internal/billing"
@@ -33,7 +34,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := storage.MigrateUp(cfg.DatabaseURL); err != nil {
+	if err := storage.MigratePanel(cfg.AdminDatabaseURL, cfg.ServiceDatabaseURL); err != nil {
 		log.Fatalf("migration failed: %v", err)
 	}
 	log.Println("database migrations applied")
@@ -45,18 +46,20 @@ func main() {
 	defer st.Close()
 
 	userRepo := users.NewRepository(st.Postgres.Pool)
+	adminRepo := admins.NewRepository(st.AdminPostgres.Pool)
 	offeringRepo := offerings.NewRepository(st.Postgres.Pool)
 	billingRepo := billing.NewRepository(st.Postgres.Pool)
 	nodeRepo := nodes.NewRepository(st.Postgres.Pool)
 	deviceRepo := devices.NewRepository(st.Postgres.Pool)
 	trafficRepo := traffic.NewRepository(st.Postgres.Pool)
-	tokenService := auth.NewTokenService(cfg.JWTSecret)
+	userTokenService := auth.NewTokenService(cfg.JWTSecret)
+	adminTokenService := auth.NewAdminTokenService(cfg.AdminJWTSecret)
 
 	hub := agentstream.NewHub().WithRepository(nodeRepo).WithDevicesRepository(deviceRepo)
 	agentWS := agentstream.NewHandler(hub, nodeRepo, deviceRepo, trafficRepo, billingRepo)
 	go billing.NewMaintenance(billingRepo, hub).Run(ctx, time.Minute)
 
-	srv := server.New(cfg, st, userRepo, offeringRepo, billingRepo, nodeRepo, deviceRepo, trafficRepo, tokenService, agentWS, hub)
+	srv := server.New(cfg, st, userRepo, adminRepo, offeringRepo, billingRepo, nodeRepo, deviceRepo, trafficRepo, userTokenService, adminTokenService, agentWS, hub)
 
 	port := cfg.Port
 	if port == "" {

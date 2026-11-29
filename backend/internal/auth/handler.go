@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/vpn-project/backend/internal/admins"
 	"github.com/vpn-project/backend/internal/config"
 	"github.com/vpn-project/backend/internal/users"
 )
@@ -22,19 +23,33 @@ type SessionStore interface {
 
 // Handler provides HTTP handlers for authentication.
 type Handler struct {
-	cfg          *config.Config
-	userRepo     *users.Repository
-	tokenService *TokenService
-	sessions     SessionStore
+	cfg           *config.Config
+	userRepo      *users.Repository
+	adminRepo     *admins.Repository
+	userTokens    *TokenService
+	adminTokens   *TokenService
+	userSessions  SessionStore
+	adminSessions SessionStore
 }
 
-// NewHandler creates a new auth handler.
-func NewHandler(cfg *config.Config, userRepo *users.Repository, tokenService *TokenService, sessions SessionStore) *Handler {
+// NewHandler creates a new auth handler with separate customer and admin dependencies.
+func NewHandler(
+	cfg *config.Config,
+	userRepo *users.Repository,
+	adminRepo *admins.Repository,
+	userTokens *TokenService,
+	adminTokens *TokenService,
+	userSessions SessionStore,
+	adminSessions SessionStore,
+) *Handler {
 	return &Handler{
-		cfg:          cfg,
-		userRepo:     userRepo,
-		tokenService: tokenService,
-		sessions:     sessions,
+		cfg:           cfg,
+		userRepo:      userRepo,
+		adminRepo:     adminRepo,
+		userTokens:    userTokens,
+		adminTokens:   adminTokens,
+		userSessions:  userSessions,
+		adminSessions: adminSessions,
 	}
 }
 
@@ -90,7 +105,7 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
-	adminExists, err := h.userRepo.Exists(ctx, users.RoleAdmin)
+	adminExists, err := h.adminRepo.Exists(ctx)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -106,13 +121,13 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := h.userRepo.Create(ctx, req.Email, hash, users.RoleAdmin)
+	admin, err := h.adminRepo.Create(ctx, req.Email, hash)
 	if err != nil {
 		respondError(w, http.StatusConflict, "email already registered")
 		return
 	}
 
-	tokens, err := h.issueTokenPair(ctx, user)
+	tokens, err := issueTokenPair(ctx, h.adminTokens, h.adminSessions, admin.ID, admin.Email, admins.RoleAdmin)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to generate tokens")
 		return
@@ -121,7 +136,7 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusCreated, tokens)
 }
 
-// Login handles user login.
+// Login handles customer login.
 func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -151,6 +166,10 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if user.Role != users.RoleUser {
+		respondError(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
 	if user.Status == users.StatusBlocked {
 		respondError(w, http.StatusForbidden, "account blocked")
 		return
@@ -168,6 +187,59 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.respondTokens(r.Context(), w, user)
+}
+
+// AdminLogin handles administrator login using only the admin database and token service.
+func (h *Handler) AdminLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+
+	var req LoginRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		respondError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.Email == "" || req.Password == "" {
+		respondError(w, http.StatusBadRequest, "email and password required")
+		return
+	}
+
+	admin, err := h.adminRepo.GetByEmail(r.Context(), req.Email)
+	if err != nil {
+		if errors.Is(err, admins.ErrAdminNotFound) {
+			respondError(w, http.StatusUnauthorized, "invalid credentials")
+			return
+		}
+		respondError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	if admin.Status == admins.StatusBlocked {
+		respondError(w, http.StatusForbidden, "account blocked")
+		return
+	}
+	if admin.Status != admins.StatusActive {
+		respondError(w, http.StatusForbidden, "account is not active")
+		return
+	}
+
+	if admin.PasswordHash == nil {
+		respondError(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
+	valid, err := VerifyPassword(req.Password, *admin.PasswordHash)
+	if err != nil || !valid {
+		respondError(w, http.StatusUnauthorized, "invalid credentials")
+		return
+	}
+
+	tokens, err := issueTokenPair(r.Context(), h.adminTokens, h.adminSessions, admin.ID, admin.Email, admins.RoleAdmin)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to generate tokens")
+		return
+	}
+	respondJSON(w, http.StatusOK, tokens)
 }
 
 // GoogleLogin handles Google OAuth login.
@@ -295,12 +367,16 @@ func telegramPlaceholderEmail(telegramID int64) string {
 }
 
 func (h *Handler) respondTokens(ctx context.Context, w http.ResponseWriter, user *users.User) {
+	if user.Role != users.RoleUser {
+		respondError(w, http.StatusForbidden, "customer access required")
+		return
+	}
 	if user.Status != users.StatusActive {
 		respondError(w, http.StatusForbidden, "account is not active")
 		return
 	}
 
-	tokens, err := h.issueTokenPair(ctx, user)
+	tokens, err := issueTokenPair(ctx, h.userTokens, h.userSessions, user.ID, user.Email, string(users.RoleUser))
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to generate tokens")
 		return
@@ -309,64 +385,124 @@ func (h *Handler) respondTokens(ctx context.Context, w http.ResponseWriter, user
 	respondJSON(w, http.StatusOK, tokens)
 }
 
-func (h *Handler) issueTokenPair(ctx context.Context, user *users.User) (*TokenPair, error) {
-	tokens, err := h.tokenService.GenerateTokenPair(user.ID, user.Email, string(user.Role))
-	if err != nil {
-		return nil, err
+func issueTokenPair(
+	ctx context.Context,
+	tokenService *TokenService,
+	sessions SessionStore,
+	identityID, email, role string,
+) (*TokenPair, error) {
+	if tokenService == nil {
+		return nil, errors.New("token service is not configured")
 	}
-	claims, err := h.tokenService.ValidateRefreshToken(tokens.RefreshToken)
-	if err != nil {
-		return nil, err
-	}
-	if h.sessions == nil {
+	if sessions == nil {
 		return nil, errors.New("refresh session store is not configured")
 	}
-	if err := h.sessions.CreateSession(ctx, user.ID, tokens.RefreshToken, claims.ExpiresAt.Time); err != nil {
+
+	tokens, err := tokenService.GenerateTokenPair(identityID, email, role)
+	if err != nil {
+		return nil, err
+	}
+	claims, err := tokenService.ValidateRefreshToken(tokens.RefreshToken)
+	if err != nil {
+		return nil, err
+	}
+	if err := sessions.CreateSession(ctx, identityID, tokens.RefreshToken, claims.ExpiresAt.Time); err != nil {
 		return nil, err
 	}
 	return tokens, nil
 }
 
-// Refresh rotates a refresh token and returns a new token pair.
+type refreshRequest struct {
+	RefreshToken string `json:"refresh_token"`
+}
+
+// Refresh rotates a customer refresh token using the customer session store.
 func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	var req struct {
-		RefreshToken string `json:"refresh_token"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RefreshToken == "" {
-		respondError(w, http.StatusBadRequest, "refresh_token required")
+	req, ok := decodeRefreshRequest(w, r)
+	if !ok {
 		return
 	}
 
-	claims, err := h.tokenService.ValidateRefreshToken(req.RefreshToken)
-	if err != nil {
+	claims, err := h.userTokens.ValidateRefreshToken(req.RefreshToken)
+	if err != nil || claims.Role != string(users.RoleUser) {
 		respondError(w, http.StatusUnauthorized, "invalid or expired refresh token")
 		return
 	}
 	user, err := h.userRepo.GetByID(r.Context(), claims.UserID)
-	if err != nil || user.Status != users.StatusActive {
+	if err != nil || user.Role != users.RoleUser || user.Status != users.StatusActive {
 		respondError(w, http.StatusUnauthorized, "user is not active")
 		return
 	}
 
-	tokens, err := h.tokenService.GenerateTokenPair(user.ID, user.Email, string(user.Role))
+	tokens, err := rotateTokenPair(
+		r.Context(), h.userTokens, h.userSessions,
+		user.ID, user.Email, string(users.RoleUser), req.RefreshToken,
+	)
+	respondRotatedTokens(w, tokens, err)
+}
+
+// AdminRefresh rotates an admin refresh token using the admin session store.
+func (h *Handler) AdminRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	req, ok := decodeRefreshRequest(w, r)
+	if !ok {
+		return
+	}
+
+	claims, err := h.adminTokens.ValidateRefreshToken(req.RefreshToken)
+	if err != nil || claims.Role != admins.RoleAdmin {
+		respondError(w, http.StatusUnauthorized, "invalid or expired refresh token")
+		return
+	}
+	admin, err := h.adminRepo.GetByID(r.Context(), claims.UserID)
+	if err != nil || admin.Status != admins.StatusActive {
+		respondError(w, http.StatusUnauthorized, "admin is not active")
+		return
+	}
+
+	tokens, err := rotateTokenPair(
+		r.Context(), h.adminTokens, h.adminSessions,
+		admin.ID, admin.Email, admins.RoleAdmin, req.RefreshToken,
+	)
+	respondRotatedTokens(w, tokens, err)
+}
+
+func rotateTokenPair(
+	ctx context.Context,
+	tokenService *TokenService,
+	sessions SessionStore,
+	identityID, email, role, oldToken string,
+) (*TokenPair, error) {
+	if tokenService == nil {
+		return nil, errors.New("token service is not configured")
+	}
+	if sessions == nil {
+		return nil, errors.New("refresh session store is not configured")
+	}
+
+	tokens, err := tokenService.GenerateTokenPair(identityID, email, role)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to generate tokens")
-		return
+		return nil, err
 	}
-	newClaims, err := h.tokenService.ValidateRefreshToken(tokens.RefreshToken)
+	newClaims, err := tokenService.ValidateRefreshToken(tokens.RefreshToken)
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to generate tokens")
-		return
+		return nil, err
 	}
-	if h.sessions == nil {
-		respondError(w, http.StatusInternalServerError, "refresh sessions are not configured")
-		return
+	if err := sessions.RotateSession(ctx, identityID, oldToken, tokens.RefreshToken, newClaims.ExpiresAt.Time); err != nil {
+		return nil, err
 	}
-	if err := h.sessions.RotateSession(r.Context(), user.ID, req.RefreshToken, tokens.RefreshToken, newClaims.ExpiresAt.Time); err != nil {
+	return tokens, nil
+}
+
+func respondRotatedTokens(w http.ResponseWriter, tokens *TokenPair, err error) {
+	if err != nil {
 		if errors.Is(err, ErrInvalidRefreshSession) {
 			respondError(w, http.StatusUnauthorized, "refresh session is revoked or expired")
 			return
@@ -374,32 +510,46 @@ func (h *Handler) Refresh(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to rotate refresh session")
 		return
 	}
-
 	respondJSON(w, http.StatusOK, tokens)
 }
 
-// Logout revokes the supplied refresh token.
+// Logout revokes the supplied customer refresh token.
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
+	logout(w, r, h.userSessions)
+}
+
+// AdminLogout revokes the supplied admin refresh token.
+func (h *Handler) AdminLogout(w http.ResponseWriter, r *http.Request) {
+	logout(w, r, h.adminSessions)
+}
+
+func logout(w http.ResponseWriter, r *http.Request, sessions SessionStore) {
 	if r.Method != http.MethodPost {
 		respondError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	var req struct {
-		RefreshToken string `json:"refresh_token"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RefreshToken == "" {
-		respondError(w, http.StatusBadRequest, "refresh_token required")
+	req, ok := decodeRefreshRequest(w, r)
+	if !ok {
 		return
 	}
-	if h.sessions == nil {
+	if sessions == nil {
 		respondError(w, http.StatusInternalServerError, "refresh sessions are not configured")
 		return
 	}
-	if err := h.sessions.RevokeSession(r.Context(), req.RefreshToken); err != nil {
+	if err := sessions.RevokeSession(r.Context(), req.RefreshToken); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to revoke refresh session")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func decodeRefreshRequest(w http.ResponseWriter, r *http.Request) (refreshRequest, bool) {
+	var req refreshRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.RefreshToken == "" {
+		respondError(w, http.StatusBadRequest, "refresh_token required")
+		return refreshRequest{}, false
+	}
+	return req, true
 }
 
 func respondJSON(w http.ResponseWriter, status int, payload any) {

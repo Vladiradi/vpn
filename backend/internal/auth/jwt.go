@@ -9,12 +9,14 @@ import (
 )
 
 const (
-	accessTokenTTL   = 15 * time.Minute
-	refreshTokenTTL  = 7 * 24 * time.Hour
-	tokenIssuer      = "vpn-panel"
-	tokenAudience    = "vpn-panel"
-	TokenTypeAccess  = "access"
-	TokenTypeRefresh = "refresh"
+	accessTokenTTL     = 15 * time.Minute
+	refreshTokenTTL    = 7 * 24 * time.Hour
+	userTokenIssuer    = "vpn-user"
+	userTokenAudience  = "vpn-user"
+	adminTokenIssuer   = "vpn-admin"
+	adminTokenAudience = "vpn-admin"
+	TokenTypeAccess    = "access"
+	TokenTypeRefresh   = "refresh"
 )
 
 // Claims represents JWT claims for a user.
@@ -33,14 +35,25 @@ type TokenPair struct {
 	ExpiresIn    int64  `json:"expires_in"`
 }
 
-// TokenService handles JWT generation and validation.
+// TokenService handles JWT generation and validation for one audience.
 type TokenService struct {
-	secret []byte
+	secret   []byte
+	issuer   string
+	audience string
 }
 
-// NewTokenService creates a new TokenService.
+// NewTokenService creates a TokenService for customer tokens.
 func NewTokenService(secret string) *TokenService {
-	return &TokenService{secret: []byte(secret)}
+	return newTokenService(secret, userTokenIssuer, userTokenAudience)
+}
+
+// NewAdminTokenService creates a TokenService for administrator tokens.
+func NewAdminTokenService(secret string) *TokenService {
+	return newTokenService(secret, adminTokenIssuer, adminTokenAudience)
+}
+
+func newTokenService(secret, issuer, audience string) *TokenService {
+	return &TokenService{secret: []byte(secret), issuer: issuer, audience: audience}
 }
 
 // GenerateTokenPair creates access and refresh tokens for a user.
@@ -75,8 +88,8 @@ func (s *TokenService) generateToken(userID, email, role, tokenType string, ttl 
 		Role:      role,
 		TokenType: tokenType,
 		RegisteredClaims: jwt.RegisteredClaims{
-			Issuer:    tokenIssuer,
-			Audience:  jwt.ClaimStrings{tokenAudience},
+			Issuer:    s.issuer,
+			Audience:  jwt.ClaimStrings{s.audience},
 			Subject:   userID,
 			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
 			IssuedAt:  jwt.NewNumericDate(now),
@@ -103,8 +116,8 @@ func (s *TokenService) validateToken(tokenString, expectedType string) (*Claims,
 		return s.secret, nil
 	},
 		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
-		jwt.WithIssuer(tokenIssuer),
-		jwt.WithAudience(tokenAudience),
+		jwt.WithIssuer(s.issuer),
+		jwt.WithAudience(s.audience),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("parse token: %w", err)

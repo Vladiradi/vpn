@@ -66,8 +66,8 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, "email required")
 		return
 	}
-	if req.Role != RoleAdmin && req.Role != RoleUser {
-		respondError(w, http.StatusBadRequest, "invalid role")
+	if req.Role != RoleUser {
+		respondError(w, http.StatusBadRequest, "role must be user")
 		return
 	}
 
@@ -167,8 +167,8 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, "email required")
 		return
 	}
-	if req.Role != RoleAdmin && req.Role != RoleUser {
-		respondError(w, http.StatusBadRequest, "invalid role")
+	if req.Role != RoleUser {
+		respondError(w, http.StatusBadRequest, "role must be user")
 		return
 	}
 

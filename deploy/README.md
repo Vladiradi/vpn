@@ -16,10 +16,48 @@ docker compose -f docker-compose.control.yml up -d
 Сервисы:
 
 - `log-server` — центральный syslog + logrotate для всех логов
-- `postgres` — PostgreSQL 16
+- `postgres` — один PostgreSQL 16; новая установка создаёт БД `vpn_service` и `vpn_admin`
 - `redis` — Redis 7
 - `panel-api` — Go backend
 - `npm` — Nginx Proxy Manager (ingress + TLS)
+- `backup` — независимые `pg_dump` обеих БД с ротацией
+
+### Две базы данных панели
+
+Service API использует `POSTGRES_USER`/`POSTGRES_DB`, `DATABASE_URL` и `JWT_SECRET`. Административная часть использует отдельные `ADMIN_POSTGRES_USER`/`ADMIN_POSTGRES_DB`, `ADMIN_DATABASE_URL` и `ADMIN_JWT_SECRET`. Пароли и JWT-секреты двух частей должны быть разными. На новой установке service БД обычно называется `vpn_service`; при обновлении сохраняется фактическое имя существующей БД, пока отдельная процедура явно его не изменит.
+
+#### Предусловия миграции существующей установки
+
+Обновление legacy-данных выполняется только через `MigratePanel(ADMIN_DATABASE_URL, DATABASE_URL)`, после резервного копирования и проверки следующих условий для каждого `users` с `role='admin'`:
+
+- **Должен существовать локальный пароль.** Step 2 блокирует OAuth-only legacy admin без `password_hash`: новый admin login не принимает customer OAuth/Telegram identity. До повторного запуска миграции установите пароль через контролируемую процедуру восстановления с проверкой владения учётной записью. Публичная регистрация первого администратора и customer OAuth endpoints такой процедурой не являются.
+- **Администратор не должен владеть VPN-ресурсами.** Step 2 блокирует admin, на которого ссылаются `devices`, `subscriptions` или `legacy_subscriptions`. Каждый ресурс нужно заранее явно переназначить выбранному customer либо осознанно удалить через отдельную контролируемую операцию после оценки последствий для доступа и статистики. Миграция не переназначает и не удаляет такие ресурсы автоматически; нельзя полагаться на `ON DELETE CASCADE`.
+
+При нарушении условия остановите rollout, выполните восстановление пароля или разберите ресурсы и только затем повторите `MigratePanel`. Не запускайте service `MigrateUp` напрямую: это обходит копирование admin-данных и защитный порядок Step 2.
+
+Разделение issuer/audience намеренно требует **повторной аутентификации всех пользователей и администраторов после обновления**: старые access/refresh JWT с `vpn-panel` не принимаются новыми контурами `vpn-user` и `vpn-admin`. Скопированные admin-сессии сохраняют хеши refresh token, сроки действия и записи ротации/отзыва (`revoked_at`, `replaced_by`), но **не совместимость старых токенов**; старый refresh token нельзя использовать для входа после upgrade.
+
+#### Инициализация ролей и баз данных
+
+При инициализации **нового пустого** volume `pgdata` официальный entrypoint PostgreSQL создаёт service role/БД из `POSTGRES_*`, затем `postgres/initdb/10-create-admin.sh` создаёт admin role и БД. Скрипт проверяет SQL-идентификаторы, не меняет существующие role/БД и не сбрасывает их пароли или владельцев.
+
+На существующем volume initdb-скрипты автоматически не выполняются. Смонтируйте обновлённый скрипт и задайте `ADMIN_POSTGRES_*`, но **во время ручного запуска initdb оставьте `POSTGRES_USER` и `POSTGRES_DB` равными существующим legacy role и БД**: скрипт использует их для подключения через `psql`. Не меняйте их заранее на `vpn_service`.
+
+```bash
+cd deploy
+# POSTGRES_USER/POSTGRES_DB всё ещё указывают на существующие legacy role/БД.
+docker compose -f docker-compose.control.yml up -d postgres
+docker compose -f docker-compose.control.yml exec postgres \
+  sh /docker-entrypoint-initdb.d/10-create-admin.sh
+```
+
+Команда идемпотентна по имени admin role/БД и создаёт только их. Смена `POSTGRES_USER`/`POSTGRES_DB` на `vpn_service` на существующем volume ничего не переименовывает и не создаёт service role/БД. Если существующая service БД называется `vpn`, оставьте `POSTGRES_DB=vpn` и путь `/vpn` в `DATABASE_URL` на время обновления; её переименование в `vpn_service` — отдельная операция, а не часть initdb или `MigratePanel`.
+
+После успешного создания admin role/БД, настройки `DATABASE_URL`/`ADMIN_DATABASE_URL` на фактически существующие БД и выполнения всех предусловий выше можно запустить обновлённый стек:
+
+```bash
+docker compose -f docker-compose.control.yml up -d
+```
 
 ### Резервное копирование и проверка восстановления
 
@@ -30,29 +68,46 @@ cd deploy
 docker compose -f docker-compose.control.yml run --rm --no-deps \
   backup /backup/run.sh backup
 docker compose -f docker-compose.control.yml exec backup \
-  sh -c 'ls -1t /backups/vpn_*.sql.gz'
+  sh -c 'ls -1t /backups/vpn_service_*.sql.gz /backups/vpn_admin_*.sql.gz'
 ```
 
-Для проверки восстановления выберите файл из списка и задайте его полный путь внутри контейнера:
+`vpn_service_YYYYMMDD_HHMMSS.sql.gz` создаётся с service credentials (`PGUSER`/`PGPASSWORD`/`PGDATABASE`), а `vpn_admin_YYYYMMDD_HHMMSS.sql.gz` — с admin credentials (`ADMIN_PGUSER`/`ADMIN_PGPASSWORD`/`ADMIN_PGDATABASE`). `RETAIN_COUNT` применяется к каждому набору независимо.
+
+Для проверки восстановления явно выберите источник `service` или `admin`, файл и новую целевую БД. Пример для admin:
 
 ```bash
-BACKUP_FILE=/backups/vpn_YYYYMMDD_HHMMSS.sql.gz
+BACKUP_SOURCE=admin
+BACKUP_FILE=/backups/vpn_admin_YYYYMMDD_HHMMSS.sql.gz
+TARGET_DATABASE=vpn_admin_restore_verify
 ```
 
-**Восстанавливайте только в отдельную, специально созданную пустую БД. Никогда не указывайте текущую рабочую БД (`POSTGRES_DB`) как цель.** В примере создаётся новая `vpn_restore_verify` из `template0`; команда завершится ошибкой, если такая БД уже существует, и не удаляет её:
+Для service задайте `BACKUP_SOURCE=service`, `BACKUP_FILE=/backups/vpn_service_YYYYMMDD_HHMMSS.sql.gz` и `TARGET_DATABASE=vpn_service_restore_verify`.
+
+**Восстанавливайте только в отдельную, специально созданную пустую БД. Никогда не указывайте `POSTGRES_DB` или `ADMIN_POSTGRES_DB` как цель.** Следующая команда создаёт цель из `template0` с владельцем, соответствующим источнику; она завершится ошибкой, если БД уже существует, и ничего не удаляет:
 
 ```bash
-docker compose -f docker-compose.control.yml exec postgres \
-  sh -c 'createdb -U "$POSTGRES_USER" --template=template0 vpn_restore_verify'
+docker compose -f docker-compose.control.yml exec \
+  -e BACKUP_SOURCE="$BACKUP_SOURCE" \
+  -e TARGET_DATABASE="$TARGET_DATABASE" \
+  postgres sh -c '
+    case "$BACKUP_SOURCE" in
+      service) owner="$POSTGRES_USER" ;;
+      admin) owner="$ADMIN_POSTGRES_USER" ;;
+      *) echo "Invalid BACKUP_SOURCE" >&2; exit 64 ;;
+    esac
+    createdb -U "$POSTGRES_USER" --owner="$owner" --template=template0 "$TARGET_DATABASE"
+  '
 docker compose -f docker-compose.control.yml run --rm --no-deps \
-  backup /backup/restore-verify.sh "$BACKUP_FILE" vpn_restore_verify
+  -e BACKUP_SOURCE="$BACKUP_SOURCE" \
+  backup /backup/restore-verify.sh "$BACKUP_FILE" "$TARGET_DATABASE"
 ```
 
-`restore-verify.sh` проверяет gzip-архив, отклоняет отсутствующую или непустую целевую БД, а также БД источника. Восстановление выполняется в одной транзакции с `ON_ERROR_STOP=1`. После успеха можно проверить объекты в изолированной БД:
+`restore-verify.sh` использует credentials выбранного источника, проверяет gzip-архив, отклоняет отсутствующую или непустую целевую БД и обе рабочие БД. Восстановление выполняется в одной транзакции с `ON_ERROR_STOP=1`. После успеха можно проверить объекты в изолированной БД:
 
 ```bash
-docker compose -f docker-compose.control.yml exec postgres \
-  sh -c 'psql -U "$POSTGRES_USER" -d vpn_restore_verify -c "\dt"'
+docker compose -f docker-compose.control.yml exec \
+  -e TARGET_DATABASE="$TARGET_DATABASE" \
+  postgres sh -c 'psql -U "$POSTGRES_USER" -d "$TARGET_DATABASE" -c "\dt"'
 ```
 
 ### Логи

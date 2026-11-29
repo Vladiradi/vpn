@@ -2,8 +2,8 @@
 set -eu
 
 usage() {
-  echo "Usage: $0 BACKUP_FILE EMPTY_TARGET_DATABASE" >&2
-  echo "Set PGDATABASE (or SOURCE_DATABASE) to the source/current database name." >&2
+  echo "Usage: BACKUP_SOURCE=service|admin $0 BACKUP_FILE EMPTY_TARGET_DATABASE" >&2
+  echo "The source selects PGUSER/PGPASSWORD/PGDATABASE or their ADMIN_PG* equivalents." >&2
 }
 
 if [ "$#" -ne 2 ]; then
@@ -13,20 +13,46 @@ fi
 
 BACKUP_FILE=$1
 TARGET_DATABASE=$2
-SOURCE_DATABASE="${SOURCE_DATABASE:-${PGDATABASE:-}}"
+BACKUP_SOURCE="${BACKUP_SOURCE:-}"
+
+case "$BACKUP_SOURCE" in
+  service)
+    SOURCE_DATABASE="${PGDATABASE:-}"
+    RESTORE_USER="${PGUSER:-}"
+    RESTORE_PASSWORD="${PGPASSWORD:-}"
+    OTHER_DATABASE="${ADMIN_PGDATABASE:-}"
+    ;;
+  admin)
+    SOURCE_DATABASE="${ADMIN_PGDATABASE:-}"
+    RESTORE_USER="${ADMIN_PGUSER:-}"
+    RESTORE_PASSWORD="${ADMIN_PGPASSWORD:-}"
+    OTHER_DATABASE="${PGDATABASE:-}"
+    ;;
+  *)
+    echo "BACKUP_SOURCE must be explicitly set to service or admin" >&2
+    usage
+    exit 64
+    ;;
+esac
 
 if [ -z "$BACKUP_FILE" ] || [ -z "$TARGET_DATABASE" ]; then
   usage
   exit 64
 fi
-if [ -z "$SOURCE_DATABASE" ]; then
-  echo "SOURCE_DATABASE or PGDATABASE must identify the source/current database" >&2
+if [ -z "$SOURCE_DATABASE" ] || [ -z "$RESTORE_USER" ]; then
+  echo "The selected backup source requires a database name and user" >&2
   exit 64
 fi
-if [ "$TARGET_DATABASE" = "$SOURCE_DATABASE" ]; then
-  echo "Refusing to restore into the source/current database: $TARGET_DATABASE" >&2
+if [ "$TARGET_DATABASE" = "$SOURCE_DATABASE" ] || { [ -n "$OTHER_DATABASE" ] && [ "$TARGET_DATABASE" = "$OTHER_DATABASE" ]; }; then
+  echo "Refusing to restore into a configured source/current database: $TARGET_DATABASE" >&2
   exit 1
 fi
+
+# Use only the selected role for both the emptiness check and the restore.
+PGUSER=$RESTORE_USER
+PGPASSWORD=$RESTORE_PASSWORD
+PGDATABASE=$SOURCE_DATABASE
+export PGUSER PGPASSWORD PGDATABASE
 case "$TARGET_DATABASE" in
   *"="*|postgres://*|postgresql://*)
     echo "The target must be a plain database name, not a connection string" >&2

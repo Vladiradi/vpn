@@ -16,12 +16,14 @@ type Config struct {
 	Port        string `env:"PORT" envDefault:"8080"`
 	LogLevel    string `env:"LOG_LEVEL" envDefault:"info"`
 
-	// Database / cache (panel only)
-	DatabaseURL string `env:"DATABASE_URL" envDefault:"postgres://vpn:vpn@localhost:5432/vpn?sslmode=disable"`
-	RedisURL    string `env:"REDIS_URL" envDefault:"redis://localhost:6379"`
+	// Databases / cache (panel only)
+	ServiceDatabaseURL string `env:"DATABASE_URL" envDefault:"postgres://vpn:vpn@localhost:5432/vpn?sslmode=disable"`
+	AdminDatabaseURL   string `env:"ADMIN_DATABASE_URL" envDefault:"postgres://vpn:vpn@localhost:5432/vpn_admin?sslmode=disable"`
+	RedisURL           string `env:"REDIS_URL" envDefault:"redis://localhost:6379"`
 
 	// Auth (panel only)
-	JWTSecret string `env:"JWT_SECRET" envDefault:"change-me-in-production"`
+	JWTSecret      string `env:"JWT_SECRET" envDefault:"change-me-in-production"`
+	AdminJWTSecret string `env:"ADMIN_JWT_SECRET" envDefault:"change-me-in-production"`
 
 	// OAuth (panel only)
 	GoogleClientID     string `env:"GOOGLE_CLIENT_ID" envDefault:""`
@@ -52,11 +54,24 @@ func Load() *Config {
 	return &cfg
 }
 
-// Validate rejects unknown providers and development settings in production panel mode.
+// Validate rejects unsafe panel configuration and unknown payment providers.
 func (c *Config) Validate() error {
 	if c.APIMode != "panel" {
 		return nil
 	}
+
+	serviceDSN := strings.TrimSpace(c.ServiceDatabaseURL)
+	adminDSN := strings.TrimSpace(c.AdminDatabaseURL)
+	if serviceDSN == "" {
+		return fmt.Errorf("DATABASE_URL is required")
+	}
+	if adminDSN == "" {
+		return fmt.Errorf("ADMIN_DATABASE_URL is required")
+	}
+	if serviceDSN == adminDSN {
+		return fmt.Errorf("DATABASE_URL and ADMIN_DATABASE_URL must use distinct databases")
+	}
+
 	production := strings.EqualFold(c.Environment, "production")
 	switch c.PaymentProvider {
 	case "stub":
@@ -73,11 +88,32 @@ func (c *Config) Validate() error {
 	if !production {
 		return nil
 	}
-	if len(c.JWTSecret) < 32 || strings.Contains(c.JWTSecret, "change-me") || c.JWTSecret == "dev-secret-change-in-production" {
-		return fmt.Errorf("JWT_SECRET must be a random value of at least 32 characters")
+
+	if err := validateJWTSecret("JWT_SECRET", c.JWTSecret); err != nil {
+		return err
 	}
-	if strings.Contains(c.DatabaseURL, "postgres://vpn:vpn@") {
-		return fmt.Errorf("DATABASE_URL contains the default development password")
+	if err := validateJWTSecret("ADMIN_JWT_SECRET", c.AdminJWTSecret); err != nil {
+		return err
+	}
+	if c.JWTSecret == c.AdminJWTSecret {
+		return fmt.Errorf("JWT_SECRET and ADMIN_JWT_SECRET must be distinct")
+	}
+	if hasDefaultDatabaseCredentials(serviceDSN) {
+		return fmt.Errorf("DATABASE_URL contains the default development credentials")
+	}
+	if hasDefaultDatabaseCredentials(adminDSN) {
+		return fmt.Errorf("ADMIN_DATABASE_URL contains the default development credentials")
 	}
 	return nil
+}
+
+func validateJWTSecret(name, secret string) error {
+	if len(secret) < 32 || strings.Contains(secret, "change-me") || secret == "dev-secret-change-in-production" {
+		return fmt.Errorf("%s must be a random value of at least 32 characters", name)
+	}
+	return nil
+}
+
+func hasDefaultDatabaseCredentials(dsn string) bool {
+	return strings.Contains(dsn, "postgres://vpn:vpn@") || strings.Contains(dsn, "postgresql://vpn:vpn@")
 }

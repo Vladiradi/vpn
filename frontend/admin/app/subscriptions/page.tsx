@@ -4,9 +4,9 @@ import { useRouter } from "next/navigation";
 import { useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "@/lib/store";
-import { listSubscriptions, activateSubscription, type Subscription } from "@/lib/api";
+import { listSubscriptions, activateSubscription } from "@/lib/api";
 import { Nav } from "@/components/nav";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
   Table,
@@ -27,19 +27,19 @@ export default function SubscriptionsPage() {
     if (!token) router.push("/login");
   }, [token, router]);
 
-  if (!token) return null;
-
   const { data, isLoading } = useQuery({
     queryKey: ["subscriptions", token],
-    queryFn: () => listSubscriptions(token),
+    queryFn: () => listSubscriptions(token!),
     enabled: !!token,
   });
 
   const activate = useMutation({
-    mutationFn: (id: string) => activateSubscription(token, id),
+    mutationFn: (id: string) => activateSubscription(token!, id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["subscriptions", token] }),
     onError: (err: Error) => toast.error(err.message),
   });
+
+  if (!token) return null;
 
   return (
     <div className="flex flex-1 flex-col">

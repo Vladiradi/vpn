@@ -1,22 +1,36 @@
+FROM ghcr.io/xtls/xray-core:26.11.9 AS xray
+
 # Build stage
 FROM golang:1.27-alpine AS builder
 
 WORKDIR /app
 
-COPY go.mod ./
+COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /bin/agent ./cmd/agent
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-w -s" -o /out/agent ./cmd/agent
 
 # Final stage
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM alpine:3.22.2
 
-COPY --from=builder /bin/agent /agent
+RUN apk add --no-cache libcap \
+    && addgroup -g 65532 -S nonroot \
+    && adduser -u 65532 -S -D -H -G nonroot nonroot \
+    && mkdir -p /data/xray \
+    && chown -R nonroot:nonroot /data/xray
 
-EXPOSE 8081
+COPY --from=xray /usr/local/bin/xray /usr/local/bin/xray
+COPY --from=builder /out/agent /usr/local/bin/agent
+
+# XRay runs as nonroot and may bind only the privileged VPN port.
+RUN setcap 'cap_net_bind_service=+ep' /usr/local/bin/xray
+
+VOLUME ["/data/xray"]
+
+EXPOSE 443/tcp 8081/tcp
 
 USER nonroot:nonroot
 
-ENTRYPOINT ["/agent"]
+ENTRYPOINT ["/usr/local/bin/agent"]

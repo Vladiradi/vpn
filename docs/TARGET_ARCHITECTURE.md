@@ -3,6 +3,8 @@
 > Статус: предложение для поэтапной реализации. Документ составлен по исходному коду репозитория; состояние действующих VPS и production-конфигурации не проверялось.
 >
 > Актуализация Step 2: **локальные критерии завершены**. Loopback PostgreSQL integration, блокировки edge cases, `go test -race ./...` и `go vet ./...` прошли. Локальный `vpn-step0` обновлён in place с сохранением volumes; схемы service 9/admin 1, раздельная auth, UI login, refresh/logout и восстановление обоих backups проверены. Стек остаётся запущенным. Реальные VPS не изменялись; подробности приведены в разделе 14.
+>
+> Актуализация Step 3: **локальный критерий завершён**. Двухконтейнерная нода без Docker socket, протокол revision/hash с applied/failed ack и last-known-good проверены полными Go/storage-тестами и изолированным E2E, включая отказ реального запуска candidate с сохранением прежней рабочей конфигурации. Production и реальные VPS не изменялись, `vpn-step0` в рамках Step 3 не трогали; Step 4 не начат. Внешние REALITY client/TLS/HTTPS fallback-пробы остаются задачей Step 7; подробности приведены в разделе 14.
 
 ## 1. Цель
 
@@ -42,12 +44,12 @@
 |---|---|---|
 | Панель | Отдельные admin/user frontend и один API | Один домен; постепенно один `panel-web` с `/admin` и `/app` |
 | Базы | `vpn_admin`/`vpn_service`, отдельные pool/DSN/миграции и composition root; локальный Step 2 завершён, включая in-place upgrade `vpn-step0` и restore обеих БД | Контролируемый rollout того же контура на реальные VPS после inventory и backup; реальные VPS пока не изменены |
-| Нода | `node-agent`, `xray`, `decoy-site`, `log-server` | `vpn-node` (agent + XRay) и `decoy-site`; логи в stdout с ротацией Docker |
-| Управление XRay | Агент монтирует Docker socket и перезапускает контейнер | Агент управляет XRay как дочерним процессом внутри `vpn-node` |
+| Нода | Локально ровно два Compose-сервиса: `vpn-node` (agent + pinned XRay 26.11.9) и `decoy-site`; опубликован только `443/tcp`, логи в stdout с Docker rotation | Тот же контур на реальных VPS после отдельного контролируемого rollout; production пока не изменён |
+| Управление XRay | Локально agent запускает и перезапускает XRay как дочерний процесс; Docker socket и Docker CLI отсутствуют | Агент управляет XRay как дочерним процессом внутри `vpn-node` без Docker API |
 | Страны | `FindByCountry` игнорирует страну | Нода имеет страну/регион; выбор только среди включённых и online-нод нужной страны |
 | Каскад | Только `freedom` direct outbound | Отдельная модель маршрута entry → exit и генерация двух согласованных конфигов |
 | 3x-ui | Админка управляет аккаунтами, нодами и тарифами | Центральный экран «Клиенты» с UUID, лимитами, QR, enable/disable и статистикой |
-| Decoy | Только README, default nginx | Версионируемый сайт и nginx-конфигурация на каждой ноде |
+| Decoy | Минимальный реальный статический сайт и nginx реализованы, внутренняя связность проверена локально; внешний fallback ещё не проверен | Версионируемый сайт и nginx-конфигурация на каждой ноде; внешние REALITY/fallback-пробы в Step 7 |
 
 **Вывод:** это эволюция текущего кода, а не новый проект.
 
@@ -262,7 +264,9 @@ AND нода и маршрут включены
 1. `MigrateAdminUp(adminDSN)` применяет независимый набор `migrations-admin` (версия 1) и создаёт `admins`, `auth_sessions`, `admin_audit_log`.
 2. `MigrateServiceToVersion8(serviceDSN)` доводит legacy service БД только до границы копирования — версии 8, но не применяет 009 раньше времени.
 3. В repeatable-read snapshot service БД и транзакции admin БД последовательно копируются `users WHERE role='admin'` → `admins`, их `auth_sessions` и их записи `audit_log` → `admin_audit_log`. `ON CONFLICT (id) DO UPDATE` делает повторный запуск идемпотентным.
-4. Только после commit в admin БД `MigrateUp(serviceDSN)` применяет остальные service-миграции. Итоговая service-версия — **9**. `009_split_admin_identity.up.sql` удаляет из service БД admin identities, их sessions и audit, затем ограничивает `users_role_check` значением `user`; customer users/sessions/audit и VPN UUID не затрагиваются.
+4. Только после commit в admin БД `MigrateUp(serviceDSN)` применяет остальные service-миграции. **На момент завершения admin-split в Step 2** итоговая service-версия — **9**. `009_split_admin_identity.up.sql` удаляет из service БД admin identities, их sessions и audit, затем ограничивает `users_role_check` значением `user`; customer users/sessions/audit и VPN UUID не затрагиваются.
+
+**Текущая версия после Step 3:** `MigrateUp` дополнительно применяет `010_node_config_sync.up.sql`, поэтому актуальная service-схема — **10**. Schema 9 здесь и в историческом статусе Step 2 описывает именно завершённый admin-split, а не текущую верхнюю версию миграций; fresh и legacy service БД теперь проверяются на schema 10.
 
 До destructive 009 обязательны две предварительные проверки legacy admin-записей:
 
@@ -322,13 +326,13 @@ docker compose -f docker-compose.control.yml exec postgres \
 
 ### Почему agent и XRay объединяются
 
-Это устраняет текущую привилегированную интеграцию с `/var/run/docker.sock` и одновременно выполняет требование о двух контейнерах. Agent становится небольшим supervisor-процессом: корректно обрабатывает сигналы, перезапускает только XRay и не требует прав root на Docker-хосте.
+Локальная реализация Step 3 устранила прежнюю привилегированную интеграцию с `/var/run/docker.sock` и одновременно выполнила требование о двух контейнерах. Agent является небольшим supervisor-процессом: корректно обрабатывает сигналы, перезапускает только XRay и не требует прав root на Docker-хосте.
 
 Это сознательное исключение из правила «один процесс на контейнер» ради простой и безопасной эксплуатации ноды. В Kubernetes те же два контейнера естественно становятся двумя контейнерами одного Pod.
 
 ### Сеть
 
-Вместо текущего `network_mode: host` для всех сервисов:
+Вместо прежнего `network_mode: host` для всех сервисов Compose ноды использует внутреннюю сеть:
 
 - `vpn-node` публикует только `443:443/tcp`;
 - `decoy-site` доступен как `decoy-site:80` только во внутренней сети Compose;
@@ -339,9 +343,9 @@ docker compose -f docker-compose.control.yml exec postgres \
 
 ## 7. Синхронизация панели и нод
 
-Сейчас конфигурация не отправляется автоматически при подключении агента (`backend/internal/agentstream/handler.go`). Это нужно исправить до добавления новых стран и каскадов.
+Панель уже автоматически отправляет initial full config snapshot после `hello` в `backend/internal/agentstream/handler.go` и повторяет синхронизацию после reconnect. Этот существующий поток сохранён в Step 3; параллельный второй push не добавляется.
 
-### Целевой протокол
+### Протокол, локально реализованный в Step 3
 
 ```mermaid
 sequenceDiagram
@@ -356,7 +360,7 @@ sequenceDiagram
     A->>A: Записать во временный файл, проверить hash
     A->>X: xray run -test -config ...
     alt Конфигурация валидна
-        A->>X: Применить новую конфигурацию
+        A->>X: Проверить реальный запуск candidate и применить конфигурацию
         A->>A: Сохранить last-known-good
         A->>P: applied(revision, hash)
         P->>DB: applied_revision = desired_revision
@@ -374,8 +378,8 @@ sequenceDiagram
 - обязательный первый snapshot после `hello`;
 - повторная синхронизация после reconnect;
 - acknowledgement об успехе/ошибке;
-- атомарная запись и `xray run -test` до применения;
-- идемпотентность: повтор той же revision не должен перезапускать XRay;
+- атомарная запись, `xray run -test` и проверка реального запуска candidate до смены active;
+- идемпотентность: повтор той же revision/hash не должен перезапускать XRay;
 - последняя рабочая конфигурация сохраняется при падении панели;
 - удаление клиента становится подтверждённым только после `applied`, а не после записи в PostgreSQL.
 
@@ -551,19 +555,25 @@ POST           /api/v1/admin/nodes/{id}/sync
 | Critical | Любой авторизованный user может сам создать device с `node_id` без активной подписки | Обход тарифов и биллинга |
 | Critical | Блокировка пользователя и истечение подписки не удаляют UUID из XRay | VPN продолжает работать после запрета |
 | Critical | В Compose заданы известные DB/JWT secrets | Компрометация при использовании как есть |
-| High | Нет первого config push после `hello` | Новая/переподключившаяся нода не получает актуальный список клиентов |
-| High | Step 2 проверен локально, но на реальные VPS не развёртывался | Production rollout требует отдельных inventory, backup и контролируемого обновления; локальный результат не заменяет эту проверку |
+| High | Step 2 и Step 3 проверены локально, но на реальные VPS не развёртывались | Production rollout требует отдельных inventory, backup и контролируемого обновления; локальный результат не заменяет эту проверку |
 | High | `FindByCountry` игнорирует `countryCode` | Клиент FI/DE может попасть на произвольную online-ноду |
-| High | Агент принимает Docker socket и эффективно имеет root-контроль хоста | Компрометация agent = компрометация VPS |
 | High | `devices.updated_at` используется, но не создан миграцией | Ошибка привязки device к subscription |
 | High | Создание subscription/device/link выполняется без единой транзакции | Частично созданные и несогласованные данные |
 | High | Миграция `005` содержит `DROP TABLE subscriptions` | Потеря production-данных при неправильном применении |
-| High | Нет revision/ack; agent только логирует ошибку применения | Панель может показывать успех, хотя XRay не изменился |
 | High | Панель не проверяет, что UUID в stats действительно принадлежит reporting-ноде | Подделка и повреждение статистики |
-| Medium | Decoy по умолчанию `127.0.0.1:8080`, nginx фактически на `:80`; реального сайта нет | Некорректная маскировка/fallback |
+| Medium | Внешний REALITY client/TLS/HTTPS fallback не проверялся; прежняя plaintext HTTP-проба вернула 400 | Маскировка и внешний fallback не доказаны; проверка отнесена к Step 7 |
 | Medium | Нулевой UUID добавляется как реальный клиент при пустом списке | Нежелательный известный идентификатор в конфигурации |
 | Medium | Frontend получает `NEXT_PUBLIC_API_URL=http://panel-api:8080` | Браузер пытается обратиться к внутреннему Docker hostname |
-| Medium | Нода и панель используют `latest`-образы и host networking | Неповторяемый деплой и лишние сетевые права |
+
+### Resolved-local: прежние риски ноды, закрытые в Step 3
+
+Эти записи сохраняют исторический контекст, но не описывают текущий Compose и не означают production rollout:
+
+- **Отсутствие initial config push после `hello`:** панель уже отправляет initial snapshot и повторяет синхронизацию после reconnect; E2E подтвердил initial `applied` без дублирующего same-hash restart.
+- **Docker socket и root-контроль Docker-хоста:** socket и Docker CLI отсутствуют, agent управляет только дочерним XRay; контейнер работает nonroot с `NET_BIND_SERVICE`.
+- **Отсутствие revision/ack и скрытые ошибки применения:** реализованы revision/hash, `applied`/`failed`, guards для stale/conflicting revisions и проверка candidate до смены active; ошибки больше не подтверждаются как успех.
+- **Прежний default decoy без реального сайта:** добавлены статический сайт и nginx-конфигурация, внутренняя связность проверена. Это не закрывает отдельный активный риск внешнего REALITY/fallback.
+- **Непредсказуемая версия XRay и host networking ноды:** XRay закреплён на 26.11.9, сервисы находятся во внутренней сети, наружу опубликован только `443/tcp`.
 
 Дополнительный эксплуатационный риск: текущий agent снимает XRay stats с `-reset=true`. Если панель недоступна после сброса локальных counters, неподтверждённые данные могут быть потеряны. При проектировании sync нужно добавить повторную доставку или явно принять возможную потерю статистики.
 
@@ -683,7 +693,27 @@ Admin auth работает только с `vpn_admin`, customer/provisioning �
 - Собрать минимальный реальный `decoy-site`.
 - Настроить stdout/local logs и ротацию без отдельного обязательного log-server.
 
-**Готово, когда:** новая пустая нода поднимается двумя контейнерами, автоматически получает config, переживает reconnect/restart, не принимает повреждённый config и не требует Docker socket.
+**Локальный статус: критерий Step 3 выполнен.** Новая пустая нода проверена в изолированном окружении; production и реальные VPS не изменялись, `vpn-step0` в рамках этого шага не трогали. Это не production rollout. **Step 4 не начат.**
+
+Факты реализации:
+
+- Compose ноды содержит ровно два сервиса: `vpn-node` (Go agent + pinned XRay **26.11.9**) и `decoy-site`. Наружу опубликован только `443/tcp`; `vpn-node` работает nonroot с `NET_BIND_SERVICE`, Docker socket и Docker CLI отсутствуют.
+- Agent сам запускает, наблюдает и контролируемо перезапускает дочерний XRay без Docker API. Существующий initial push после `hello` в `backend/internal/agentstream/handler.go` сохранён, второй независимый push не добавлен.
+- Реализованы config revision/hash и различимые `applied`/`failed` ack, стабильный hash пустой ноды, per-node push ordering, reconnect при переполнении очереди и guards против stale/conflicting revisions.
+- Candidate `.json` записывается атомарно, проходит `xray run -test` и проверку реального запуска до смены active. State сохраняется атомарно; last-known-good не заменяется неподтверждёнными данными и используется для rollback.
+- Agent и XRay пишут эксплуатационные логи в stdout/stderr; настроен Docker `local` logging driver с ротацией `100m` × `10`. Отдельный обязательный `log-server` отсутствует.
+
+Проверки:
+
+- `go test -race ./...` и `go vet ./...` прошли полностью.
+- Полный `TEST_DATABASE_URL=<isolated-loopback-DSN> go test -race -v ./internal/storage` прошёл без `SKIP` и `FAIL`, включая fresh/legacy schema **10** после миграции 010 и node sync SQL.
+- Изолированный E2E с временной fake panel и реальными двумя контейнерами подтвердил initial `applied` после `hello`, reconnect/restart без duplicate same-hash restart, идемпотентность и `applied` при последующем valid recovery. Также проверены внутренний decoy, listeners на `443` и `127.0.0.1:10085`, stdout/stderr logging и настройки rotation.
+- Negative E2E подтвердил `failed` при hash mismatch и XRay-invalid config с неизменными active/state/PID. При failed real-start прежний active/state и old last-known-good не были заменены, прежняя рабочая конфигурация восстановлена; последующий valid candidate успешно получил `applied`.
+- Временный test harness и все созданные для проверки собственные Docker resources удалены.
+
+**Ограничение проверки:** внешний REALITY client/TLS/HTTPS fallback probe не выполнялся и остаётся задачей Step 7. Прежняя plaintext HTTP fallback-проба вернула 400 и не считается успешной проверкой fallback. Внутренняя связность с decoy не заменяет внешнюю проверку маскировки.
+
+**Готово, когда:** новая пустая нода поднимается двумя контейнерами, автоматически получает config, переживает reconnect/restart, не принимает повреждённый config и не требует Docker socket. **Локально этот критерий выполнен перечисленными проверками; для production требуется отдельный rollout после inventory/backup.**
 
 ### Шаг 4. Построить админку клиентов по модели 3x-ui
 

@@ -1,4 +1,4 @@
-.PHONY: build build-panel build-agent test run docker run-docker clean
+.PHONY: build build-panel build-agent test run run-agent docker docker-vpn-node clean
 
 build: build-panel build-agent
 
@@ -20,8 +20,8 @@ run-agent:
 docker:
 	docker build -t vpn-panel:latest .
 
-docker-agent:
-	docker build -f Dockerfile.agent -t vpn-agent:latest .
+docker-vpn-node:
+	docker build -f Dockerfile.agent -t vpn-node:latest .
 
 clean:
 	rm -rf bin/

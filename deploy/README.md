@@ -110,9 +110,9 @@ docker compose -f docker-compose.control.yml exec \
   postgres sh -c 'psql -U "$POSTGRES_USER" -d "$TARGET_DATABASE" -c "\dt"'
 ```
 
-### Логи
+### Логи Control Plane
 
-Логи **не хранятся в PostgreSQL** и **не в Docker internal json-file**. Все контейнеры отправляют логи по syslog в отдельный контейнер `log-server`, который пишет их в named volume `logs` (`/var/log/vpn/<service>.log`).
+Логи Control Plane **не хранятся в PostgreSQL** и **не в Docker internal json-file**. Все его контейнеры отправляют логи по syslog в отдельный контейнер `log-server`, который пишет их в named volume `logs` (`/var/log/vpn/<service>.log`). Эта схема относится только к `docker-compose.control.yml`; VPN-нода использует Docker `local` logging, описанный ниже.
 
 Ротация настроена через `logrotate` внутри `log-server`:
 
@@ -131,12 +131,7 @@ docker exec deploy-log-server-1 tail -f /var/log/vpn/deploy-postgres-1.log
 
 ## VPN Node (VPS 2+)
 
-```bash
-cd deploy
-docker compose -f docker-compose.vpn.yml up -d
-```
-
-Перед запуском создайте `.env`:
+Перед запуском создайте `.env` рядом с Compose-файлом:
 
 ```env
 PANEL_URL=https://panel.example.com
@@ -144,7 +139,38 @@ NODE_TOKEN=<enroll-token-from-admin-panel>
 NODE_PUBLIC_IP=<this-vps-public-ip>
 ```
 
-VPN-нода также отправляет логи в локальный `log-server`.
+- `PANEL_URL` — HTTPS-адрес панели; agent преобразует его в исходящее WSS-подключение к `/api/v1/nodes/stream`.
+- `NODE_TOKEN` — enroll token, выданный при создании ноды в административной панели.
+- `NODE_PUBLIC_IP` — публичный IP этой VPN-ноды.
+
+Запуск:
+
+```bash
+cd deploy
+docker compose -f docker-compose.vpn.yml up -d --build
+```
+
+Compose создаёт ровно два сервиса:
+
+- `vpn-node` — Go agent и дочерний процесс XRay в одном образе. XRay закреплён на версии `26.11.9`; agent сам проверяет конфигурацию и управляет процессом. Контейнер работает от nonroot-пользователя и получает только capability `NET_BIND_SERVICE` для TCP/443. Named volume `xray-config` монтируется в `/data/xray` и сохраняет последнюю рабочую конфигурацию.
+- `decoy-site` — версионируемый nginx-образ со статическим сайтом из `decoy-site/`. Он доступен только как `decoy-site:80` во внутренней bridge-сети.
+
+Наружу публикуется единственный порт `443:443/tcp`. Agent health `:8081`, XRay StatsService и nginx не публикуются. `/var/run/docker.sock`, Docker CLI, host network и отдельные контейнеры `xray`, `node-agent`, `log-server` на VPN-ноде не используются.
+
+### Логи VPN Node
+
+Agent, XRay и nginx пишут в stdout/stderr. Для обоих сервисов включён Docker `local` logging driver с `max-size: 100m` и `max-file: 10`: старые файлы автоматически ротируются, отдельный log-server не требуется.
+
+Просмотр состояния и логов:
+
+```bash
+cd deploy
+docker compose -f docker-compose.vpn.yml ps
+docker compose -f docker-compose.vpn.yml logs -f vpn-node
+docker compose -f docker-compose.vpn.yml logs -f decoy-site
+```
+
+Логи остаются локальными на VPN VPS и не отправляются в syslog Control Plane.
 
 ## Minikube (локальный Kubernetes)
 

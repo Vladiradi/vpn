@@ -1,6 +1,7 @@
 package xray
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"testing"
 )
@@ -90,23 +91,66 @@ func TestConfigBuilder_Build_MissingShortIDs(t *testing.T) {
 	}
 }
 
-func TestConfigBuilder_EmptyClientsUsesRandomPlaceholder(t *testing.T) {
-	cfg, err := NewConfigBuilder(NodeConfig{
-		RealityDest:       "www.microsoft.com",
-		RealityPrivateKey: "test-private-key",
-		RealityShortIDs:   []string{"0123456789abcdef"},
-	}, nil).Build()
+func TestConfigBuilder_EmptyClientsUsesDeterministicPlaceholder(t *testing.T) {
+	build := func(privateKey string) map[string]any {
+		t.Helper()
+		cfg, err := NewConfigBuilder(NodeConfig{
+			RealityDest:       "www.microsoft.com",
+			RealityPrivateKey: privateKey,
+			RealityShortIDs:   []string{"0123456789abcdef"},
+		}, nil).Build()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	placeholderID := func(cfg map[string]any) string {
+		t.Helper()
+		inbounds := cfg["inbounds"].([]map[string]any)
+		settings := inbounds[0]["settings"].(map[string]any)
+		clients := settings["clients"].([]map[string]any)
+		if len(clients) != 1 || clients[0]["email"] != "unassigned-placeholder" {
+			t.Fatalf("unexpected placeholder clients: %+v", clients)
+		}
+		return clients[0]["id"].(string)
+	}
+
+	first := build("test-private-key")
+	second := build("test-private-key")
+	otherKey := build("other-private-key")
+	firstJSON, err := json.Marshal(first)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("marshal first config: %v", err)
 	}
-	inbounds := cfg["inbounds"].([]map[string]any)
+	secondJSON, err := json.Marshal(second)
+	if err != nil {
+		t.Fatalf("marshal second config: %v", err)
+	}
+	if string(firstJSON) != string(secondJSON) {
+		t.Fatal("identical empty-node settings produced different config JSON")
+	}
+	if sha256.Sum256(firstJSON) != sha256.Sum256(secondJSON) {
+		t.Fatal("identical empty-node settings produced different hashes")
+	}
+
+	firstID := placeholderID(first)
+	if firstID != placeholderID(second) {
+		t.Fatal("identical REALITY private key produced different placeholder UUIDs")
+	}
+	if firstID == placeholderID(otherKey) {
+		t.Fatal("different REALITY private keys produced the same placeholder UUID")
+	}
+	if len(firstID) != 36 || firstID == "00000000-0000-0000-0000-000000000000" {
+		t.Fatalf("unsafe placeholder UUID %q", firstID)
+	}
+	if firstID[14] != '4' || (firstID[19] != '8' && firstID[19] != '9' && firstID[19] != 'a' && firstID[19] != 'b') {
+		t.Fatalf("placeholder UUID has invalid version or variant: %q", firstID)
+	}
+
+	inbounds := first["inbounds"].([]map[string]any)
 	settings := inbounds[0]["settings"].(map[string]any)
-	clients := settings["clients"].([]map[string]any)
-	if len(clients) != 1 || clients[0]["id"] == "00000000-0000-0000-0000-000000000000" {
-		t.Fatalf("unsafe placeholder clients: %+v", clients)
-	}
 	fallbacks := settings["fallbacks"].([]map[string]any)
-	if fallbacks[0]["dest"] != "127.0.0.1:80" {
-		t.Fatalf("default decoy = %v, want 127.0.0.1:80", fallbacks[0]["dest"])
+	if fallbacks[0]["dest"] != "decoy-site:80" {
+		t.Fatalf("default decoy = %v, want decoy-site:80", fallbacks[0]["dest"])
 	}
 }

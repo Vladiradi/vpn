@@ -6,28 +6,14 @@
 #   NODE_TOKEN=<enroll-token-from-admin-panel>
 #   NODE_PUBLIC_IP=203.0.113.10
 
-# Docker logging driver works at the Docker Engine level (before the Compose
-# network is up), so it cannot resolve the "log-server" service name.
-# Use the published host port instead — log-server maps 127.0.0.1:514.
-x-logging: &syslog-logging
-  driver: syslog
+x-logging: &local-logging
+  driver: local
   options:
-    syslog-address: "udp://127.0.0.1:514"
-    tag: "{{.Name}}"
+    max-size: "100m"
+    max-file: "10"
 
 services:
-  log-server:
-    build:
-      context: ./log-server
-      dockerfile: Dockerfile
-    volumes:
-      - logs:/var/log/vpn
-    ports:
-      - "127.0.0.1:514:514/udp"
-      - "127.0.0.1:514:514/tcp"
-    restart: unless-stopped
-
-  node-agent:
+  vpn-node:
     build:
       context: ../backend
       dockerfile: Dockerfile.agent
@@ -36,36 +22,36 @@ services:
       PANEL_URL: ${PANEL_URL}
       NODE_TOKEN: ${NODE_TOKEN}
       NODE_PUBLIC_IP: ${NODE_PUBLIC_IP}
+    ports:
+      - "443:443/tcp"
     volumes:
-      # Agent needs Docker access to restart XRay when config changes.
-      - /var/run/docker.sock:/var/run/docker.sock
-      # Shared volume where agent writes xray config.json
       - xray-config:/data/xray
-    logging: *syslog-logging
+    networks:
+      - vpn-node
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    logging: *local-logging
     depends_on:
-      log-server:
+      decoy-site:
         condition: service_started
     restart: unless-stopped
 
-  xray:
-    image: teddysun/xray:latest
-    container_name: xray
-    network_mode: host
-    volumes:
-      - xray-config:/etc/xray:ro
-    logging: *syslog-logging
-    restart: unless-stopped
-    depends_on:
-      - node-agent
-
   decoy-site:
-    image: nginx:alpine
-    network_mode: host
-    volumes:
-      - ../decoy-site:/usr/share/nginx/html:ro
-    logging: *syslog-logging
+    build:
+      context: ../decoy-site
+      dockerfile: Dockerfile
+    expose:
+      - "80"
+    networks:
+      - vpn-node
+    logging: *local-logging
     restart: unless-stopped
 
 volumes:
   xray-config:
-  logs:
+
+networks:
+  vpn-node:
+    driver: bridge

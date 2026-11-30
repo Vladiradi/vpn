@@ -6,7 +6,7 @@
 
 ## 1. Краткое резюме и статус MVP
 
-Система состоит из **модульного Go-монолита `panel-api`**, отдельного процесса **`node-agent`**, двух независимых **Next.js UI** и VPN-нод на **XRay**. Панель управляет пользователями, тарифами, подписками, устройствами и желаемой конфигурацией нод. Агент получает эту конфигурацию и применяет её к локальному XRay.
+Система состоит из **модульного Go-монолита `panel-api`**, двух независимых **Next.js UI** и VPN-нод на **XRay**. Панель управляет пользователями, тарифами, подписками, устройствами и желаемой конфигурацией нод. В каждом Compose-контейнере `vpn-node` отдельный процесс `node-agent` получает конфигурацию и применяет её к дочернему XRay.
 
 **PostgreSQL — источник истины.** VPN-трафик пользователей идёт напрямую между клиентом и XRay на VPN-ноде по **VLESS + REALITY, TCP/443**; через панель, PostgreSQL или Redis он не проходит.
 
@@ -18,10 +18,10 @@
 - создание `pending`-подписки, активация через payment stub или вручную администратором;
 - атомарная активация подписки с созданием связанного VLESS-устройства;
 - выдача VLESS URI, QR и публичной ссылки `/sub/{token}`;
-- исходящее WebSocket-подключение агента, heartbeat, полная синхронизация XRay-конфига и сбор статистики;
+- исходящее WebSocket-подключение агента, heartbeat, полная синхронизация XRay-конфига с revision/hash и acknowledgement, сбор статистики;
 - отзыв устройств при блокировке пользователя и фоновое истечение подписок: `billing.Maintenance` запущен в `panel-api` и выполняется сразу при старте, затем каждую минуту.
 
-Это **каркас MVP, а не production-ready сервис**. Реальная оплата отсутствует: stub всегда подтверждает платёж, Platega остаётся skeleton без реальных API-вызовов. Каталог `decoy-site` содержит только README, а не маскирующий сайт. Sing-box JSON является **outbound-фрагментом**, а не готовой конфигурацией клиента. Манифесты Minikube предназначены для локальной демонстрации.
+Это **каркас MVP, а не production-ready сервис**. Реальная оплата отсутствует: stub всегда подтверждает платёж, Platega остаётся skeleton без реальных API-вызовов. `decoy-site` содержит версионируемый статический сайт и nginx-конфигурацию, но публичный REALITY fallback требует отдельной интеграционной проверки. Sing-box JSON является **outbound-фрагментом**, а не готовой конфигурацией клиента. Манифесты Minikube предназначены для локальной демонстрации.
 
 ## 2. Архитектурные принципы и границы
 
@@ -29,20 +29,20 @@
 
 `panel-api` объединяет auth, billing, offerings, users, devices, nodes, subscription, traffic и Agent Hub в одном процессе. Домены разделены пакетами `backend/internal/*`, PostgreSQL-доступ вынесен в repository-слои, платёжный провайдер скрыт за `payments.Provider`. Отдельных billing-, user- или node-микросервисов нет.
 
-`node-agent` — другой исполняемый файл из того же Go-модуля, а не вторая роль `panel-api` внутри одного процесса. Общие типы WS-протокола и генератор XRay-конфигурации находятся в `internal/agentstream` и `internal/xray`.
+`node-agent` — другой исполняемый файл из того же Go-модуля, а не вторая роль `panel-api` внутри одного процесса. Общие типы WS-протокола и генератор XRay-конфигурации находятся в `internal/agentstream` и `internal/xray`. В Compose agent является supervisor дочернего XRay внутри `vpn-node`, поэтому Docker API и socket на ноде не нужны.
 
 ### 2.2. Control plane и data plane
 
 - **Control plane:** NPM, два UI, `panel-api`, PostgreSQL, Redis, локальные log-server и backup. Отвечает за identity, коммерческое состояние, выдачу доступов и желаемую конфигурацию.
-- **Data plane:** отдельный VPS с `node-agent`, XRay и decoy-контейнером. Отвечает за реальное VPN-соединение и локальные метрики XRay.
+- **Data plane:** отдельный VPS ровно с двумя Compose-сервисами: `vpn-node` (agent + XRay) и `decoy-site`. Отвечает за реальное VPN-соединение и локальные метрики XRay.
 - Панель не открывает входящее управляющее соединение к ноде. Агент сам устанавливает исходящий WS/WSS к `PANEL_URL`; ответы и `config` идут по уже открытому каналу.
-- Потеря связи с панелью не означает немедленную остановку XRay: последний применённый конфиг остаётся локально. При переподключении панель снова отправляет полный снимок конфигурации.
+- Потеря связи с панелью не означает немедленную остановку XRay: last-known-good конфиг остаётся в named volume. При переподключении панель снова отправляет полный снимок конфигурации.
 
 ### 2.3. Желаемое состояние и доставка конфигурации
 
-PostgreSQL хранит желаемое состояние доступов. Для каждой синхронизации панель заново читает ноду и разрешённые устройства, строит **полный** XRay `config.json` и отправляет его агенту. В список клиентов попадают только неотозванные и включённые устройства активных пользователей; для устройств с подпиской также проверяются её статус, срок и лимит трафика.
+PostgreSQL хранит желаемое состояние доступов. Для каждой синхронизации панель заново читает ноду и разрешённые устройства, строит **полный** XRay `config.json` и отправляет его агенту с revision и hash. В список клиентов попадают только неотозванные и включённые устройства активных пользователей; для устройств с подпиской также проверяются её статус, срок и лимит трафика.
 
-Доставка push является **best-effort**: ошибка отправки после активации или отзыва логируется, но не откатывает уже зафиксированное состояние БД. Механизм восстановления — повторный push при следующем изменении и обязательная синхронизация при reconnect агента. Durable outbox, подтверждение применения и версия конфигурации отсутствуют.
+Доставка push остаётся **best-effort**: ошибка отправки после активации или отзыва логируется и не откатывает уже зафиксированное состояние БД. Агент атомарно записывает snapshot, проверяет его через `xray run -test`, сохраняет last-known-good и возвращает `applied` либо `failed`; панель сохраняет результат применения. Обязательный `PushConfig` сразу после `hello` и после каждого reconnect восстанавливает синхронизацию. Durable outbox по-прежнему отсутствует, поэтому повторный push при следующем изменении остаётся частью механизма восстановления.
 
 ### 2.4. Фактическая роль Redis и масштабирование панели
 
@@ -103,12 +103,12 @@ flowchart LR
     end
 
     subgraph DP["Data plane — публичный VPN VPS / Compose"]
-        Agent["node-agent<br/>исходящее управление"]
-        subgraph XRayContainer["Контейнер xray"]
-            XRay["XRay<br/>VLESS + REALITY + TCP :443<br/>direct freedom"]
+        subgraph NodeContainer["Контейнер vpn-node"]
+            Agent["node-agent<br/>supervisor и исходящее управление"]
+            XRay["Дочерний XRay<br/>VLESS + REALITY + TCP :443<br/>direct freedom"]
         end
         subgraph DecoyContainer["Отдельный контейнер decoy-site"]
-            Decoy["Nginx :80<br/>сейчас заглушка"]
+            Decoy["Nginx :80<br/>версионируемый статический сайт"]
         end
     end
 
@@ -123,12 +123,12 @@ flowchart LR
     Panel -->|"Service pool: доменные данные, customer sessions, трафик"| SDB
     Panel -->|"PING при старте и /health"| Redis
 
-    Agent -.->|"исходящий WS/WSS: hello, heartbeat, stats"| Panel
-    Panel -.->|"config по открытому WS"| Agent
-    Agent -.->|"config.json, restart, statsquery"| XRay
+    Agent -.->|"исходящий WS/WSS: hello, heartbeat, stats, ack"| Panel
+    Panel -.->|"full config + revision/hash по открытому WS"| Agent
+    Agent -.->|"config test, restart, statsquery"| XRay
     Client ==>|"VPN: VLESS + REALITY + TCP<br/>публичный IP VPS :443"| XRay
     XRay ==>|"direct freedom"| Internet
-    XRay -.->|"fallback HTTP :80"| Decoy
+    XRay -.->|"fallback по внутренней сети<br/>decoy-site:80"| Decoy
 ```
 
 NPM на control VPS и XRay на VPN VPS оба используют внешний порт 443, но это разные хосты и разные потоки. Конкретные Proxy Hosts в NPM настраиваются вручную; декларативной конфигурации маршрутов в репозитории нет.
@@ -142,24 +142,24 @@ NPM на control VPS и XRay на VPN VPS оба используют внешн
 ```mermaid
 flowchart LR
     App["Клиентское приложение<br/>VLESS + REALITY + TCP"]
-    HTTPClient["Обычный не-VPN HTTP-клиент"]
+    HTTPClient["Обычный HTTPS-клиент"]
     Internet["Internet"]
 
     subgraph VPS["Публичный VPN VPS"]
-        subgraph XRayContainer["Контейнер xray"]
+        subgraph NodeContainer["Контейнер vpn-node"]
             Inbound["VLESS inbound + REALITY<br/>публичный IP VPS :443"]
             Routing["XRay routing<br/>direct freedom"]
             Inbound --> Routing
         end
         subgraph DecoyContainer["Отдельный контейнер decoy-site"]
-            Decoy["Nginx :80<br/>контент пока не реализован"]
+            Decoy["Nginx :80<br/>статический сайт Aster & Field"]
         end
     end
 
     App ==>|"VLESS + REALITY + TCP :443"| Inbound
     Routing ==>|"Прямой выход в Internet"| Internet
-    Inbound -.->|"Неавторизованный TLS / не-VLESS fallback<br/>HTTP :80"| Decoy
-    HTTPClient -->|"Обычный HTTP :80"| Decoy
+    Inbound -.->|"Неавторизованный TLS / не-VLESS fallback<br/>внутренний decoy-site:80"| Decoy
+    HTTPClient ==>|"Обычный HTTPS-запрос :443"| Inbound
 ```
 
 Панель, PostgreSQL и Redis в пользовательском VPN-потоке не участвуют. Панель только заранее передаёт конфигурацию агенту по управляющему WS/WSS; при недоступной панели XRay продолжает использовать последний применённый конфиг.
@@ -200,17 +200,17 @@ flowchart LR
 | Компонент | Фактическая ответственность | Стек и особенности |
 |---|---|---|
 | `panel-api` | HTTP API, RBAC, миграции, доменные транзакции, генерация доступов, Agent Hub, maintenance | Go; `go.mod` — 1.25.0, Docker builder — Go 1.27; `net/http`, pgx, gorilla/websocket, golang-jwt, distroless runtime |
-| `node-agent` | WS reconnect, hello/heartbeat/stats, запись конфига, restart XRay | Отдельный `cmd/agent`; Docker API через socket; локальный `/health` на 8081 не проверяет состояние XRay или WS |
+| `vpn-node` / `node-agent` | WS reconnect, hello/heartbeat/stats, revision/hash acknowledgement, атомарная запись и проверка конфига, supervisor XRay | Отдельный `cmd/agent`; XRay запускается дочерним процессом без Docker API; локальный `/health` на 8081 не публикуется |
 | User UI | Вход, выбор offering, stub-оплата, кабинет, отображение доступов | Next.js 16.3.4, React 19.2.8, TypeScript, App Router, TanStack Query, Zustand, Tailwind 4 |
 | Admin UI | Пользователи, ноды, offerings, подписки, трафик | Отдельный Next.js-стек; использует admin auth/me endpoints, защищённые отдельной backend middleware |
 | PostgreSQL | `vpn_service`: customers и VPN domain; `vpn_admin`: admins, sessions, audit | PostgreSQL 16; два pgx pool и embedded migration sets; `cmd/panel` запускает `MigratePanel` для обеих БД |
 | Redis | Техническая зависимость запуска и health | Redis 7; доменных операций чтения/записи в коде нет |
 | NPM | Внешний HTTP/HTTPS ingress и WebSocket upgrade | Nginx Proxy Manager, ручная настройка Proxy Hosts и Let's Encrypt |
-| XRay | VLESS + REALITY inbound и исходящий freedom | TCP/443, локальный StatsService на 127.0.0.1:10085, полный конфиг генерируется панелью |
-| decoy-site | Fallback для не-VLESS подключений | Nginx на VPN VPS; XRay fallback настроен на HTTP/80, контент сайта не реализован |
-| log-server / backup | Локальные эксплуатационные файлы | syslog + logrotate; Compose настраивает раздельные `pg_dump` для `vpn_service` и `vpn_admin`, по 7 копий на БД |
+| XRay | VLESS + REALITY inbound и исходящий freedom | Pinned `26.11.9`; TCP/443, локальный StatsService на 127.0.0.1:10085 внутри `vpn-node`, полный конфиг генерируется панелью |
+| decoy-site | Fallback для не-VLESS подключений | Pinned nginx `1.29.3-alpine`, статический сайт и собственный nginx config; только внутренний `decoy-site:80` |
+| log-server / backup | Локальные эксплуатационные файлы Control Plane | syslog + logrotate только в control Compose; раздельные `pg_dump` для `vpn_service` и `vpn_admin`, по 7 копий на БД |
 
-Dockerfiles UI используют Node 20 и Next.js standalone output. Backend runtime — distroless nonroot, но это не устраняет привилегии, которые агент получает через Docker socket на VPN-хосте.
+Dockerfiles UI используют Node 20 и Next.js standalone output. Panel runtime — distroless nonroot. `vpn-node` использует Alpine nonroot; XRay получает file capability `cap_net_bind_service`, а Compose отбрасывает остальные capabilities. Docker socket и Docker CLI в образ не входят.
 
 ## 5. Ключевые потоки
 
@@ -225,7 +225,7 @@ sequenceDiagram
     participant DB as "PostgreSQL"
     participant H as "Agent Hub in-memory"
     participant A as "node-agent"
-    participant X as "XRay"
+    participant X as "Дочерний XRay"
 
     U->>UI: Выбрать доступный offering
     UI->>P: POST /api/v1/subscriptions с Bearer JWT
@@ -241,14 +241,21 @@ sequenceDiagram
     DB-->>P: Активная подписка
     P->>H: PushConfig(node_id)
     H->>DB: Прочитать ноду и разрешённые устройства
-    H->>A: Полный XRay config по WS
-    A->>X: Записать конфиг и перезапустить XRay
+    H->>A: Полный XRay config + revision/hash по WS
+    A->>A: Атомарная запись и xray run -test
+    alt Конфигурация валидна
+        A->>X: Перезапустить дочерний процесс
+        A-->>P: applied(revision, hash)
+    else Ошибка
+        A-->>P: failed(revision, ошибка)
+        Note over A,X: Сохранить last-known-good
+    end
     P-->>UI: status=paid и активная подписка
     UI->>P: GET device config с Bearer JWT
     P-->>UI: VLESS URI и sing-box outbound-фрагмент
 
     Note over P,Pay: CreatePayment в HTTP-потоке не вызывается; webhook и запись платежа отсутствуют.
-    Note over P,A: Ошибка push только логируется; активация в PostgreSQL уже завершена.
+    Note over P,A: HTTP-активация не ждёт applied; результат применения приходит асинхронно.
 ```
 
 Выбор ноды через `FindByCountry` — это `ORDER BY created_at LIMIT 1` среди online-нод нужной страны, **не балансировка нагрузки**. Жёсткие лимиты создания устройств не учитывают реальную загрузку CPU, сети или число активных VPN-сессий.
@@ -259,11 +266,11 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    participant A as "node-agent"
+    participant A as "node-agent / vpn-node"
     participant P as "panel-api / WS handler"
     participant DB as "PostgreSQL"
     participant H as "Agent Hub in-memory"
-    participant X as "XRay"
+    participant X as "Дочерний XRay"
 
     A->>P: Исходящий WS/WSS /api/v1/nodes/stream
     A->>P: hello: enroll token, public_ip, version
@@ -271,23 +278,30 @@ sequenceDiagram
     DB-->>P: Нода найдена
     P->>DB: status=online, last_seen_at=NOW()
     P->>H: Register(node_id, WebSocket)
-    P->>DB: Загрузить REALITY-параметры и разрешённые устройства
-    P->>A: config: полный снимок XRay
-    A->>A: Записать /data/xray/config.json
-    alt Docker Compose
-        A->>X: Найти контейнер и restart через Docker socket
-    else Minikube
-        A->>X: Обновить shared volume; wrapper перезапускает XRay
+    P->>H: Обязательный начальный PushConfig после hello
+    H->>DB: Загрузить REALITY-параметры, устройства и revision
+    H->>A: config: полный снимок + revision + hash
+    A->>A: Проверить hash, атомарно записать candidate
+    A->>X: xray run -test -config candidate
+    alt Конфигурация валидна
+        A->>X: Перезапустить дочерний XRay
+        A->>A: Сохранить last-known-good
+        A-->>P: applied(revision, hash)
+        P->>DB: Сохранить applied revision
+    else Ошибка записи, hash или test
+        A-->>P: failed(revision, ошибка)
+        P->>DB: Сохранить ошибку применения
+        Note over A,X: Текущий рабочий XRay не заменяется
     end
     loop Каждые 10 секунд
         A->>P: heartbeat
         P->>DB: Обновить online и last_seen_at
     end
-    Note over A,P: После разрыва агент ждёт 5 секунд и переподключается; панель помечает ноду offline.
+    Note over A,P: После разрыва агент ждёт 5 секунд и переподключается; начальный PushConfig повторяется.
     Note over P,X: Изменение ноды, выдача или отзыв доступа вызывают новый полный снимок, а не патч клиента.
 ```
 
-При создании ноды plaintext enroll token возвращается администратору один раз; в `nodes.api_token` сохраняется его SHA-256. REALITY keypair и short IDs генерируются панелью при обновлении конфигурации ноды, если ещё не заданы.
+При создании ноды plaintext enroll token возвращается администратору один раз; в `nodes.api_token` сохраняется его SHA-256. REALITY keypair и short IDs генерируются панелью при обновлении конфигурации ноды, если ещё не заданы. Compose-агент запускает и перезапускает `/usr/local/bin/xray` сам, без Docker socket. Отдельный legacy Minikube wrapper с `KUBERNETES_MODE=1` описан в разделе 7.3 и не участвует в этом Compose-потоке.
 
 ### 5.3. Телеметрия и истечение доступа
 
@@ -301,7 +315,7 @@ sequenceDiagram
     participant H as "Agent Hub"
 
     loop Каждые 60 секунд в Compose-режиме
-        A->>X: docker exec xray api statsquery -reset=true
+        A->>X: Локальный xray api statsquery -reset=true
         X-->>A: Uplink/downlink по UUID
         A->>P: stats: агрегат ноды и значения устройств
         P->>DB: Проверить UUID и принадлежность устройства этой ноде
@@ -313,7 +327,8 @@ sequenceDiagram
         M->>DB: status=expired и revoked_at у связанных устройств
         M->>H: PushConfig для затронутых нод
     end
-    Note over A,X: В KUBERNETES_MODE=1 сбор статистики через Docker API отключён.
+    Note over A,X: StatsService доступен только на 127.0.0.1:10085 внутри vpn-node.
+    Note over A,X: В legacy KUBERNETES_MODE=1 сбор статистики отключён.
 ```
 
 Учёт трафика best-effort: это не отдельная metering-система с идемпотентными событиями и сверкой. Приём статистики и изменение доступа асинхронны относительно VPN-трафика.
@@ -423,20 +438,20 @@ Backup делает независимые `pg_dump` для `vpn_service` и `vp
 
 ### 7.2. Docker Compose: VPN node
 
-`deploy/docker-compose.vpn.yml` запускается отдельно на каждом VPN VPS:
+`deploy/docker-compose.vpn.yml` запускается отдельно на каждом VPN VPS и содержит ровно два сервиса:
 
-- `node-agent` получает `PANEL_URL`, `NODE_TOKEN`, `NODE_PUBLIC_IP`, монтирует `/var/run/docker.sock` и named volume `/data/xray`;
-- `xray` работает с `network_mode: host`, читает общий volume как `/etc/xray` и слушает TCP/443;
-- `decoy-site` — Nginx с host network и read-only монтированием `decoy-site/`;
-- отдельный log-server пишет логи этой ноды в её локальный named volume.
+- `vpn-node` собирается из `backend/Dockerfile.agent`: Go agent и pinned XRay `26.11.9` находятся в одном Alpine-образе. Agent получает `PANEL_URL`, `NODE_TOKEN`, `NODE_PUBLIC_IP`, запускает `/usr/local/bin/xray` как дочерний процесс, проверяет candidate config и перезапускает его без Docker API. Named volume `xray-config` смонтирован в writable `/data/xray` для конфигурации и last-known-good.
+- `vpn-node` работает от nonroot UID/GID 65532. Compose задаёт `cap_drop: ALL` и добавляет только `NET_BIND_SERVICE`, необходимую XRay для TCP/443. Наружу публикуется только `443:443/tcp`; health `:8081` и StatsService `:10085` остаются непубличными.
+- `decoy-site` собирается из `decoy-site/Dockerfile` на pinned nginx `1.29.3-alpine`. Статический сайт и nginx config входят в образ, а не монтируются с хоста. Сервис имеет только `expose: 80` и доступен как `decoy-site:80` в общей bridge-сети; публичного порта у него нет.
+- Отдельных сервисов `node-agent`, `xray` и `log-server` нет. Docker socket, Docker CLI, host network и host-path mount для decoy не используются.
 
-Логи control plane и VPN-нод **не централизованы между хостами**: каждый Compose-стек имеет собственный локальный log-server. Ротация настроена по размеру 100 MB с десятью архивами и сжатием.
+Agent, дочерний XRay и nginx пишут в stdout/stderr. Docker `local` logging для каждого сервиса ограничен `max-size: 100m` и `max-file: 10`, поэтому локальная ротация не требует дополнительного контейнера. Это не меняет Control Plane: его `docker-compose.control.yml` по-прежнему использует syslog в собственный log-server, `logrotate` со сжатием и named volume `logs`. Логи между хостами не централизованы.
 
-### 7.3. Краткое отличие Minikube
+### 7.3. Краткое отличие legacy Minikube
 
-`deploy/k8s/minikube/` — **demo-манифесты**, а не production Kubernetes-платформа. Они используют локальные образы (`imagePullPolicy: Never`), ingress-nginx без TLS redirect, одну реплику панели и PostgreSQL StatefulSet с PVC.
+`deploy/k8s/minikube/` — **demo-манифесты**, а не production Kubernetes-платформа и не описание текущего VPN Compose. Они используют локальные образы (`imagePullPolicy: Never`), ingress-nginx без TLS redirect, одну реплику панели и PostgreSQL StatefulSet с PVC.
 
-VPN demo объединяет agent и XRay в один Pod с `hostNetwork`, `hostPort: 443` и NodePort 30443. Вместо Docker socket применяется `KUBERNETES_MODE=1`: agent пишет в shared `emptyDir`, shell-wrapper в XRay-контейнере следит за mtime и перезапускает процесс. Статистика в этом режиме не собирается. Backup и log-server из Compose здесь не развёрнуты.
+Legacy VPN demo объединяет agent и XRay в один Pod с `hostNetwork`, `hostPort: 443` и NodePort 30443. В этом отдельном пути применяется `KUBERNETES_MODE=1`: agent пишет в shared `emptyDir`, а shell-wrapper в XRay-контейнере следит за mtime и перезапускает процесс. Статистика в legacy-режиме не собирается. Backup и log-server из Compose здесь не развёрнуты. Для production Kubernetes нужен новый манифест по модели `vpn-node` + `decoy-site`, без переноса demo host networking и wrapper как готового решения.
 
 ## 8. Security и trust boundaries
 
@@ -447,7 +462,7 @@ VPN demo объединяет agent и XRay в один Pod с `hostNetwork`, `h
 - **Агент:** аутентифицируется отдельным node token в первом `hello`, а не пользовательским JWT. Для защиты токена и REALITY private key внешний канал должен быть WSS.
 - **Публичная подписка:** владение `/sub/{token}` достаточно для получения VLESS UUID и параметров подключения. Ссылку нужно считать секретом; механизма её ротации в API нет.
 - **PostgreSQL:** `vpn_service` содержит REALITY private keys, subscription tokens, customer refresh/node-token hashes; `vpn_admin` — password hashes и admin refresh sessions. Разные DB roles ограничивают доступ приложения, но обе БД находятся на одном PostgreSQL-хосте: его компрометация затрагивает оба контура.
-- **VPN-хост:** Docker socket у агента — граница высокого доверия к панели и процессу агента; host network у XRay и decoy увеличивает последствия компрометации контейнера.
+- **VPN-хост:** Compose-агент не получает Docker socket и не может через него управлять хостом. Nonroot `vpn-node` имеет только `NET_BIND_SERVICE`; XRay и decoy используют bridge-network вместо host network, а единственный публичный listener — TCP/443. При этом named volume ноды содержит REALITY private key и активные UUID, поэтому компрометация контейнера всё равно требует revoke/rotation секретов ноды.
 - **Секреты примеров:** Compose требует отдельные service/admin PostgreSQL и JWT secrets через `.env`; production validation проверяет оба JWT secret, различие DSN/secrets и отсутствие default DB credentials. Minikube содержит явно development credentials и payment stub. Эти проверки сами по себе не создают секреты, политики доступа или TLS.
 
 ## 9. Приоритетные ограничения production readiness
@@ -456,12 +471,12 @@ VPN demo объединяет agent и XRay в один Pod с `hostNetwork`, `h
 
 1. **P0 — нет реального платёжного контура.** `CreatePayment` не вызывается в покупке, Platega не проверяет оплату, нет invoice/webhook/idempotency. Default stub активирует доступ без денег; при этом production validation запрещает stub, поэтому готовой production-комбинации провайдера сейчас нет.
 2. **P0 — защищённая выдача QR/file требует доработки.** Браузерные API используют same-origin rewrites во внутренний `panel-api`, а `/sub/{token}` проксируется через user UI. Однако QR и file download в UI открываются обычными `<img>`/`<a>` без Bearer-заголовка, а backend требует JWT. Нужен проверенный способ выдачи защищённых файлов.
-3. **P0 — поставляемые конфигурации не являются production TLS/bootstrap baseline.** NPM admin порт 81 ограничен loopback, но используются mutable `latest`-образы NPM/XRay, а Proxy Hosts настраиваются вручную. Нужны фиксация версий, firewall и воспроизводимый bootstrap; бэкапы по-прежнему хранятся локально.
+3. **P0 — поставляемые конфигурации не являются production TLS/bootstrap baseline.** XRay и decoy nginx закреплены по версиям, но NPM по-прежнему использует mutable `latest`, а Proxy Hosts настраиваются вручную. Нужны фиксация остальных версий, firewall и воспроизводимый bootstrap; бэкапы по-прежнему хранятся локально.
 4. **P1 — control plane не масштабируется горизонтально.** Agent Hub и auth rate limiter находятся в памяти процесса; maintenance запускается в каждой панели. Для нескольких реплик нужны distributed routing/pub-sub либо выделенный coordinator, лидерство фоновых задач и внешний rate limiting.
-5. **P1 — нет подтверждённого жизненного цикла конфигурации.** Push не имеет ACK от XRay, сохранённой версии, durable retry или статуса применения; ошибка после commit видна только в логе. Каждое применение в Compose перезапускает XRay, что может прерывать существующие подключения.
+5. **P1 — жизненный цикл конфигурации не полностью durable.** Revision/hash, `applied`/`failed`, atomic write, config test и last-known-good реализованы, но durable outbox отсутствует, а HTTP-операция не ждёт acknowledgement. Каждое применение новой revision в Compose перезапускает дочерний XRay, что может прерывать существующие подключения.
 6. **P1 — отказоустойчивость доступа ограничена.** Выбор первой online-ноды по стране не является балансировкой или автоматическим failover уже выданных клиентов. Метрики загрузки и capacity-aware scheduling отсутствуют, а online основан на живом WS/heartbeat, не на проверке клиентского VPN-подключения.
-7. **P1 — эксплуатационная надёжность не доказана.** Логи и backup локальны, внешняя копия и проверка восстановления не автоматизированы; alerting и централизованные метрики отсутствуют. Учёт трафика best-effort, в Minikube он отключён, `audit_log` не наполняется.
-8. **P2 — клиентский и маскировочный контур не завершены.** Sing-box response нужно встраивать в полный клиентский конфиг самостоятельно. Decoy имеет только README, хотя Compose и XRay fallback уже описаны; правдоподобный контент и поведение при сканировании нужно реализовать и проверить отдельно.
+7. **P1 — эксплуатационная надёжность не доказана.** Логи и backup локальны, внешняя копия и проверка восстановления не автоматизированы; alerting и централизованные метрики отсутствуют. Учёт трафика best-effort, в legacy Minikube он отключён, `audit_log` не наполняется.
+8. **P2 — клиентский и маскировочный контур не завершены.** Sing-box response нужно встраивать в полный клиентский конфиг самостоятельно. Версионируемый decoy и nginx config реализованы, но внешнее поведение REALITY fallback при сканировании ещё нужно проверить интеграционным тестом на ноде.
 9. **P2 — XHTTP и каскадная маршрутизация не реализованы.** Текущие generator, VLESS URI и sing-box fragment рассчитаны на TCP, а XRay-конфигурация использует только direct `freedom`. Для каскада нужны route model, отдельные служебные доступы и cascade outbounds; XHTTP дополнительно потребует согласованных изменений generator, URI, sing-box и тестов.
 
 ## 10. Карта репозитория
@@ -469,22 +484,22 @@ VPN demo объединяет agent и XRay в один Pod с `hostNetwork`, `h
 | Путь | Содержимое |
 |---|---|
 | `backend/cmd/panel/` | Composition root панели: config, миграции, storage, repositories, Hub, maintenance, HTTP server |
-| `backend/cmd/agent/` | Отдельный node-agent: WS reconnect, heartbeat, stats, применение конфига |
+| `backend/cmd/agent/` | Node-agent: WS reconnect, heartbeat, stats, supervisor XRay, проверка и применение конфига |
 | `backend/internal/server/` | Маршруты `/api/v1`, `/health`, `/sub/{token}` и wiring handlers |
 | `backend/internal/auth/`, `middleware/` | JWT, OAuth/Telegram, refresh-сессии, RBAC, rate limit |
 | `backend/internal/billing/`, `offerings/`, `payments/` | Подписки, активация, тарифы, maintenance, payment stub и Platega skeleton |
 | `backend/internal/devices/`, `subscription/` | Устройства и лимиты, VLESS URI, QR, файлы и публичная подписка |
-| `backend/internal/nodes/`, `agentstream/` | Node registry, enroll token, in-memory Hub и WS-протокол |
-| `backend/internal/xray/`, `dockerctl/` | Полный XRay config, REALITY keys, stats parser, Docker API |
+| `backend/internal/nodes/`, `agentstream/` | Node registry, enroll token, in-memory Hub и WS-протокол с acknowledgement |
+| `backend/internal/xray/` | Полный XRay config, REALITY keys и stats parser |
 | `backend/internal/users/`, `traffic/` | Администрирование пользователей и хранение статистики |
 | `backend/internal/storage/` | PostgreSQL/Redis clients и SQL-миграции |
 | `frontend/user/` | Next.js User UI: `app/`, `components/`, `lib/api.ts`, auth store |
 | `frontend/admin/` | Отдельный Next.js Admin UI с аналогичной структурой |
-| `deploy/docker-compose.control.yml` | Control plane, NPM, локальные логи и backup |
-| `deploy/docker-compose.vpn.yml` | Agent, XRay, decoy и локальные логи VPN VPS |
-| `deploy/npm/`, `backup/`, `log-server/` | Ручная настройка ingress и вспомогательные контейнеры |
-| `deploy/k8s/minikube/` | Демонстрационные Kubernetes-манифесты |
-| `decoy-site/` | Только описание требований к маскирующему сайту |
+| `deploy/docker-compose.control.yml` | Control plane, NPM, syslog log-server и backup |
+| `deploy/docker-compose.vpn.yml` | Ровно `vpn-node` и `decoy-site`, Docker local logs на VPN VPS |
+| `deploy/npm/`, `backup/`, `log-server/` | Ручная настройка ingress и вспомогательные контейнеры Control Plane |
+| `deploy/k8s/minikube/` | Legacy демонстрационные Kubernetes-манифесты |
+| `decoy-site/` | Версионируемый статический сайт, nginx config и Dockerfile |
 | `docs/` | План, реализация, целевая архитектура и настоящее описание текущего кода |
 | `.github/workflows/`, `.gitlab-ci.yml` | CI build/test и ручные deployment jobs |
 

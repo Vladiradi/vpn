@@ -38,13 +38,13 @@ func TestMigrateUpPostgresIntegration(t *testing.T) {
 		}
 		defer conn.Close(context.Background())
 
-		assertMigrationVersion(t, ctx, conn, 9)
+		assertMigrationVersion(t, ctx, conn, 10)
 		assertFreshSchema(t, ctx, conn)
 
 		if err := MigrateUp(dsn); err != nil {
 			t.Fatalf("run migrations a second time: %v", err)
 		}
-		assertMigrationVersion(t, ctx, conn, 9)
+		assertMigrationVersion(t, ctx, conn, 10)
 	})
 
 	t.Run("legacy subscriptions", func(t *testing.T) {
@@ -72,7 +72,7 @@ func TestMigrateUpPostgresIntegration(t *testing.T) {
 		if err := MigrateUp(dsn); err != nil {
 			t.Fatalf("upgrade legacy database: %v", err)
 		}
-		assertMigrationVersion(t, ctx, conn, 9)
+		assertMigrationVersion(t, ctx, conn, 10)
 
 		var gotUserID, gotToken string
 		var gotExpiresAt time.Time
@@ -276,6 +276,11 @@ func assertFreshSchema(t *testing.T, ctx context.Context, conn *pgx.Conn) {
 		{table: "devices", name: "updated_at", dataType: "timestamp with time zone", nullable: "NO"},
 		{table: "devices", name: "enabled", dataType: "boolean", nullable: "NO"},
 		{table: "nodes", name: "country_code", dataType: "character varying", nullable: "NO", maxLength: 2},
+		{table: "nodes", name: "desired_revision", dataType: "bigint", nullable: "NO"},
+		{table: "nodes", name: "desired_hash", dataType: "character varying", nullable: "NO", maxLength: 64},
+		{table: "nodes", name: "applied_revision", dataType: "bigint", nullable: "NO"},
+		{table: "nodes", name: "applied_hash", dataType: "character varying", nullable: "NO", maxLength: 64},
+		{table: "nodes", name: "last_config_error", dataType: "text", nullable: "YES"},
 		{table: "offerings", name: "traffic_limit_bytes", dataType: "bigint", nullable: "YES"},
 		{table: "auth_sessions", name: "refresh_token_hash", dataType: "character", nullable: "NO", maxLength: 64},
 		{table: "auth_sessions", name: "expires_at", dataType: "timestamp with time zone", nullable: "NO"},

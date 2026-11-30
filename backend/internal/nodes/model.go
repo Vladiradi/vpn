@@ -26,6 +26,11 @@ type Node struct {
 	RealityPublicKey  *string    `json:"reality_public_key,omitempty"`
 	RealityShortIDs   []string   `json:"reality_short_ids,omitempty"`
 	DecoyHost         *string    `json:"decoy_host,omitempty"`
+	DesiredRevision   int64      `json:"desired_revision"`
+	DesiredHash       string     `json:"desired_hash"`
+	AppliedRevision   int64      `json:"applied_revision"`
+	AppliedHash       string     `json:"applied_hash"`
+	LastConfigError   *string    `json:"last_config_error,omitempty"`
 	LastSeenAt        *time.Time `json:"last_seen_at,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`
 	UpdatedAt         time.Time  `json:"updated_at"`

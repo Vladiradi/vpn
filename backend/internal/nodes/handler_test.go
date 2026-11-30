@@ -84,18 +84,41 @@ func TestMergeNodeConfigCountryCode(t *testing.T) {
 	}
 }
 
-func TestNodeJSONIncludesCountryAndOmitsTokens(t *testing.T) {
-	node := Node{CountryCode: "DE", TokenHash: "hash-secret", APIToken: "api-secret"}
+func TestNodeJSONIncludesSyncFieldsAndOmitsSecrets(t *testing.T) {
+	privateKey := "private-secret"
+	configError := "invalid config"
+	node := Node{
+		CountryCode:       "DE",
+		TokenHash:         "hash-secret",
+		APIToken:          "api-secret",
+		RealityPrivateKey: &privateKey,
+		DesiredRevision:   2,
+		DesiredHash:       "desired-hash",
+		AppliedRevision:   1,
+		AppliedHash:       "applied-hash",
+		LastConfigError:   &configError,
+	}
 	encoded, err := json.Marshal(node)
 	if err != nil {
 		t.Fatalf("marshal node: %v", err)
 	}
 
 	jsonText := string(encoded)
-	if !strings.Contains(jsonText, `"country_code":"DE"`) {
-		t.Fatalf("node JSON does not contain country code: %s", jsonText)
+	for _, field := range []string{
+		`"country_code":"DE"`,
+		`"desired_revision":2`,
+		`"desired_hash":"desired-hash"`,
+		`"applied_revision":1`,
+		`"applied_hash":"applied-hash"`,
+		`"last_config_error":"invalid config"`,
+	} {
+		if !strings.Contains(jsonText, field) {
+			t.Errorf("node JSON does not contain %s: %s", field, jsonText)
+		}
 	}
-	if strings.Contains(jsonText, "hash-secret") || strings.Contains(jsonText, "api-secret") {
-		t.Fatalf("node JSON exposes token material: %s", jsonText)
+	for _, secret := range []string{"hash-secret", "api-secret", "private-secret"} {
+		if strings.Contains(jsonText, secret) {
+			t.Fatalf("node JSON exposes secret %q: %s", secret, jsonText)
+		}
 	}
 }

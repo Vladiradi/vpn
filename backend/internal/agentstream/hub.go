@@ -19,12 +19,22 @@ type Agent struct {
 	Send   chan Message
 }
 
+type configNodeRepository interface {
+	GetByID(ctx context.Context, id string) (*nodes.Node, error)
+	SetDesiredConfig(ctx context.Context, id, hash string) (int64, error)
+}
+
+type configDeviceRepository interface {
+	ListByNode(ctx context.Context, nodeID string) ([]devices.Device, error)
+}
+
 // Hub manages all connected agents.
 type Hub struct {
-	mu         sync.RWMutex
-	agents     map[string]*Agent // node_id -> agent
-	nodeRepo   *nodes.Repository
-	deviceRepo *devices.Repository
+	mu          sync.RWMutex
+	agents      map[string]*Agent // node_id -> agent
+	configLocks sync.Map          // node_id -> *sync.Mutex
+	nodeRepo    configNodeRepository
+	deviceRepo  configDeviceRepository
 }
 
 // NewHub creates a new agent hub.
@@ -35,13 +45,13 @@ func NewHub() *Hub {
 }
 
 // WithRepository returns a hub that can load node configuration from storage.
-func (h *Hub) WithRepository(repo *nodes.Repository) *Hub {
+func (h *Hub) WithRepository(repo configNodeRepository) *Hub {
 	h.nodeRepo = repo
 	return h
 }
 
 // WithDevicesRepository returns a hub that can load devices for XRay client lists.
-func (h *Hub) WithDevicesRepository(repo *devices.Repository) *Hub {
+func (h *Hub) WithDevicesRepository(repo configDeviceRepository) *Hub {
 	h.deviceRepo = repo
 	return h
 }
@@ -53,21 +63,28 @@ func (h *Hub) Register(a *Agent) {
 
 	if old, ok := h.agents[a.NodeID]; ok {
 		close(old.Send)
-		old.Conn.Close()
+		if old.Conn != nil {
+			old.Conn.Close()
+		}
 	}
 	h.agents[a.NodeID] = a
 }
 
-// Unregister removes an agent from the hub.
-func (h *Hub) Unregister(nodeID string) {
+// Unregister removes an agent if it is still the registered connection for its node.
+func (h *Hub) Unregister(agent *Agent) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if a, ok := h.agents[nodeID]; ok {
-		delete(h.agents, nodeID)
-		close(a.Send)
-		a.Conn.Close()
+	current, ok := h.agents[agent.NodeID]
+	if !ok || current != agent {
+		return false
 	}
+	delete(h.agents, agent.NodeID)
+	close(agent.Send)
+	if agent.Conn != nil {
+		agent.Conn.Close()
+	}
+	return true
 }
 
 // Get returns an agent by node ID.
@@ -88,6 +105,9 @@ func (h *Hub) SendConfig(nodeID string, cfg nodes.Node) bool {
 // PushConfig loads a node and its devices from storage, builds the XRay config,
 // and sends it to the connected agent. It implements nodes.ConfigPusher.
 func (h *Hub) PushConfig(ctx context.Context, nodeID string) error {
+	unlock := h.lockConfig(nodeID)
+	defer unlock()
+
 	if h.nodeRepo == nil {
 		return fmt.Errorf("node repository not configured")
 	}
@@ -97,10 +117,26 @@ func (h *Hub) PushConfig(ctx context.Context, nodeID string) error {
 		return fmt.Errorf("load node: %w", err)
 	}
 
-	return h.sendConfig(ctx, nodeID, *node, nil)
+	return h.sendConfigLocked(ctx, nodeID, *node, nil)
 }
 
 func (h *Hub) sendConfig(ctx context.Context, nodeID string, node nodes.Node, clients []xray.Client) error {
+	unlock := h.lockConfig(nodeID)
+	defer unlock()
+	return h.sendConfigLocked(ctx, nodeID, node, clients)
+}
+
+func (h *Hub) lockConfig(nodeID string) func() {
+	value, _ := h.configLocks.LoadOrStore(nodeID, &sync.Mutex{})
+	lock := value.(*sync.Mutex)
+	lock.Lock()
+	return lock.Unlock
+}
+
+func (h *Hub) sendConfigLocked(ctx context.Context, nodeID string, node nodes.Node, clients []xray.Client) error {
+	if h.nodeRepo == nil {
+		return fmt.Errorf("node repository not configured")
+	}
 	if clients == nil {
 		if h.deviceRepo == nil {
 			return fmt.Errorf("device repository not configured")
@@ -119,7 +155,23 @@ func (h *Hub) sendConfig(ctx context.Context, nodeID string, node nodes.Node, cl
 	if err != nil {
 		return fmt.Errorf("build XRay config: %w", err)
 	}
-	if !h.sendConfigPayload(nodeID, xrayCfg) {
+	hash, err := HashXRayConfig(xrayCfg)
+	if err != nil {
+		return fmt.Errorf("hash XRay config: %w", err)
+	}
+	revision, err := h.nodeRepo.SetDesiredConfig(ctx, nodeID, hash)
+	if err != nil {
+		return fmt.Errorf("store desired config: %w", err)
+	}
+	if revision <= 0 {
+		return fmt.Errorf("store desired config: invalid revision %d", revision)
+	}
+	if !h.sendConfigPayload(nodeID, ConfigPayload{
+		NodeID:     nodeID,
+		Revision:   revision,
+		Hash:       hash,
+		XRayConfig: xrayCfg,
+	}) {
 		return fmt.Errorf("agent not connected or config queue is full")
 	}
 	return nil
@@ -141,23 +193,30 @@ func toXrayNodeConfig(n nodes.Node) xray.NodeConfig {
 	return cfg
 }
 
-func (h *Hub) sendConfigPayload(nodeID string, xrayCfg map[string]any) bool {
+func (h *Hub) sendConfigPayload(nodeID string, config ConfigPayload) bool {
 	h.mu.RLock()
+	defer h.mu.RUnlock()
 	a, ok := h.agents[nodeID]
-	h.mu.RUnlock()
 	if !ok {
 		return false
 	}
 
 	payload := map[string]any{
-		"node_id":     nodeID,
-		"xray_config": xrayCfg,
+		"node_id":     config.NodeID,
+		"revision":    config.Revision,
+		"hash":        config.Hash,
+		"xray_config": config.XRayConfig,
 	}
 
 	select {
 	case a.Send <- Message{Type: MessageTypeConfig, Payload: payload}:
 		return true
 	default:
+		// Force a reconnect so the initial push retries the persisted latest config.
+		// The send channel is closed only by Register/Unregister under h.mu.
+		if a.Conn != nil {
+			_ = a.Conn.Close()
+		}
 		return false
 	}
 }

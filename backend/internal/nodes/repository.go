@@ -62,6 +62,7 @@ func (r *Repository) GetByID(ctx context.Context, id string) (*Node, error) {
 	query := `
 		SELECT id, name, hostname, country_code, ip, status, token_hash, api_token,
 		       reality_dest, reality_private_key, reality_public_key, reality_short_ids, decoy_host,
+		       desired_revision, desired_hash, applied_revision, applied_hash, last_config_error,
 		       last_seen_at, created_at, updated_at
 		FROM nodes
 		WHERE id = $1
@@ -82,6 +83,7 @@ func (r *Repository) GetByAPITokenHash(ctx context.Context, hash string) (*Node,
 	query := `
 		SELECT id, name, hostname, country_code, ip, status, token_hash, api_token,
 		       reality_dest, reality_private_key, reality_public_key, reality_short_ids, decoy_host,
+		       desired_revision, desired_hash, applied_revision, applied_hash, last_config_error,
 		       last_seen_at, created_at, updated_at
 		FROM nodes
 		WHERE api_token = $1
@@ -102,6 +104,7 @@ func (r *Repository) List(ctx context.Context) ([]Node, error) {
 	query := `
 		SELECT id, name, hostname, country_code, ip, status, token_hash, api_token,
 		       reality_dest, reality_private_key, reality_public_key, reality_short_ids, decoy_host,
+		       desired_revision, desired_hash, applied_revision, applied_hash, last_config_error,
 		       last_seen_at, created_at, updated_at
 		FROM nodes
 		ORDER BY created_at DESC
@@ -177,6 +180,7 @@ func (r *Repository) FindByCountry(ctx context.Context, countryCode string) (*No
 	query := `
 		SELECT id, name, hostname, country_code, ip, status, token_hash, api_token,
 		       reality_dest, reality_private_key, reality_public_key, reality_short_ids, decoy_host,
+		       desired_revision, desired_hash, applied_revision, applied_hash, last_config_error,
 		       last_seen_at, created_at, updated_at
 		FROM nodes
 		WHERE UPPER(country_code) = $1 AND status = $2
@@ -203,6 +207,73 @@ func (r *Repository) UpdateStatus(ctx context.Context, id string, status Status)
 		return fmt.Errorf("update node status: %w", err)
 	}
 	return nil
+}
+
+// SetDesiredConfig stores the config hash and advances its revision only when it changes.
+func (r *Repository) SetDesiredConfig(ctx context.Context, id, hash string) (int64, error) {
+	if hash == "" {
+		return 0, fmt.Errorf("set desired config: hash is required")
+	}
+
+	query := `
+		UPDATE nodes
+		SET desired_revision = CASE
+		        WHEN desired_hash = $2 THEN desired_revision
+		        ELSE desired_revision + 1
+		    END,
+		    desired_hash = $2,
+		    last_config_error = CASE
+		        WHEN desired_hash = $2 THEN last_config_error
+		        ELSE NULL
+		    END,
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING desired_revision
+	`
+	var revision int64
+	if err := r.pool.QueryRow(ctx, query, id, hash).Scan(&revision); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, ErrNodeNotFound
+		}
+		return 0, fmt.Errorf("set desired config: %w", err)
+	}
+	return revision, nil
+}
+
+// RecordConfigApplied records a current acknowledgement and ignores stale or mismatched ones.
+func (r *Repository) RecordConfigApplied(ctx context.Context, id string, revision int64, hash string) (bool, error) {
+	result, err := r.pool.Exec(ctx, `
+		UPDATE nodes
+		SET applied_revision = $2, applied_hash = $3, last_config_error = NULL, updated_at = NOW()
+		WHERE id = $1 AND desired_revision = $2 AND desired_hash = $3
+	`, id, revision, hash)
+	if err != nil {
+		return false, fmt.Errorf("record applied config: %w", err)
+	}
+	return result.RowsAffected() == 1, nil
+}
+
+// RecordConfigFailure records a current pending config error and ignores stale or applied revisions.
+func (r *Repository) RecordConfigFailure(ctx context.Context, id string, revision int64, hash, configError string) (bool, error) {
+	result, err := r.pool.Exec(ctx, `
+		UPDATE nodes
+		SET last_config_error = $4, updated_at = NOW()
+		WHERE id = $1 AND desired_revision = $2 AND desired_hash = $3
+		  AND NOT (applied_revision = $2 AND applied_hash = $3)
+	`, id, revision, hash, truncateConfigError(configError))
+	if err != nil {
+		return false, fmt.Errorf("record config failure: %w", err)
+	}
+	return result.RowsAffected() == 1, nil
+}
+
+func truncateConfigError(configError string) string {
+	const maxLength = 4096
+	runes := []rune(configError)
+	if len(runes) > maxLength {
+		return string(runes[:maxLength])
+	}
+	return configError
 }
 
 // NodeConfigUpdate holds editable node configuration fields.
@@ -243,7 +314,8 @@ func (r *Repository) scanNodeRow(row nodeScanner) (*Node, error) {
 		&node.TokenHash, &node.APIToken,
 		&node.RealityDest, &node.RealityPrivateKey, &node.RealityPublicKey,
 		&node.RealityShortIDs, &node.DecoyHost,
-		&node.LastSeenAt, &node.CreatedAt, &node.UpdatedAt,
+		&node.DesiredRevision, &node.DesiredHash, &node.AppliedRevision, &node.AppliedHash,
+		&node.LastConfigError, &node.LastSeenAt, &node.CreatedAt, &node.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err

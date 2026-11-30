@@ -2,9 +2,8 @@
 package xray
 
 import (
+	"crypto/sha256"
 	"fmt"
-
-	"github.com/google/uuid"
 )
 
 // Client represents a VLESS client entry.
@@ -57,9 +56,13 @@ func (b *ConfigBuilder) Build() (map[string]any, error) {
 		})
 	}
 	if len(clients) == 0 {
-		// Keep the config valid without installing a publicly known UUID.
+		// Keep empty-node configs stable without installing a publicly known UUID.
+		digest := sha256.Sum256([]byte("vpn-node/xray-placeholder/v1\x00" + b.Node.RealityPrivateKey))
+		digest[6] = digest[6]&0x0f | 0x40
+		digest[8] = digest[8]&0x3f | 0x80
+		placeholderID := fmt.Sprintf("%x-%x-%x-%x-%x", digest[0:4], digest[4:6], digest[6:8], digest[8:10], digest[10:16])
 		clients = append(clients, map[string]any{
-			"id":    uuid.NewString(),
+			"id":    placeholderID,
 			"email": "unassigned-placeholder",
 			"flow":  "xtls-rprx-vision",
 		})
@@ -152,5 +155,5 @@ func (b *ConfigBuilder) decoyAddress() string {
 	if b.Node.DecoyHost != "" {
 		return fmt.Sprintf("%s:80", b.Node.DecoyHost)
 	}
-	return "127.0.0.1:80"
+	return "decoy-site:80"
 }

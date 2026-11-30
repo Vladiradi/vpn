@@ -49,7 +49,7 @@ func TestMigratePanelPostgresIntegration(t *testing.T) {
 		defer service.Close(context.Background())
 
 		assertMigrationVersion(t, ctx, admin, 1)
-		assertMigrationVersion(t, ctx, service, 9)
+		assertMigrationVersion(t, ctx, service, 10)
 		assertFreshSchema(t, ctx, service)
 		assertFreshAdminSchema(t, ctx, admin)
 		assertDatabaseInvariant(t, ctx, service, "admin tables must not exist in service database", `
@@ -63,7 +63,7 @@ func TestMigratePanelPostgresIntegration(t *testing.T) {
 			t.Fatalf("retry fresh panel migration: %v", err)
 		}
 		assertMigrationVersion(t, ctx, admin, 1)
-		assertMigrationVersion(t, ctx, service, 9)
+		assertMigrationVersion(t, ctx, service, 10)
 	})
 
 	t.Run("legacy admin and customer data", func(t *testing.T) {
@@ -81,7 +81,7 @@ func TestMigratePanelPostgresIntegration(t *testing.T) {
 		defer admin.Close(context.Background())
 
 		assertMigrationVersion(t, ctx, admin, 1)
-		assertMigrationVersion(t, ctx, service, 9)
+		assertMigrationVersion(t, ctx, service, 10)
 		assertCopiedLegacyAdmins(t, ctx, admin, data)
 		assertCopiedLegacyAdminSessions(t, ctx, admin, data)
 		assertCopiedLegacyAdminAudit(t, ctx, admin, data)
@@ -106,7 +106,7 @@ func TestMigratePanelPostgresIntegration(t *testing.T) {
 			`SELECT COUNT(*) = 2 FROM auth_sessions`)
 		assertDatabaseInvariant(t, ctx, admin, "admin audit copy remains idempotent",
 			`SELECT COUNT(*) = 1 FROM admin_audit_log`)
-		assertMigrationVersion(t, ctx, service, 9)
+		assertMigrationVersion(t, ctx, service, 10)
 	})
 
 	t.Run("blocked OAuth-only legacy admin", func(t *testing.T) {

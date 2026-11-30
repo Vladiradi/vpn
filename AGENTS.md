@@ -1,8 +1,8 @@
 # AGENTS.md
 
-Этот файл задаёт рабочие правила для всего репозитория и фиксирует текущий порядок реализации целевой архитектуры. Источник архитектурного плана — `docs/TARGET_ARCHITECTURE.md`, раздел 14 (`docs/TARGET_ARCHITECTURE.md:628-745`). Этот файл не заменяет его: при изменении архитектурного плана оба документа нужно синхронизировать.
+Этот файл задаёт рабочие правила для всего репозитория и фиксирует текущий порядок реализации целевой архитектуры. Источник архитектурного плана — `docs/TARGET_ARCHITECTURE.md`, раздел 14. Этот файл не заменяет его: при изменении архитектурного плана оба документа нужно синхронизировать.
 
-This file defines repository-wide working rules and records the current implementation order for the target architecture. The source of the architectural plan is `docs/TARGET_ARCHITECTURE.md`, section 14 (`docs/TARGET_ARCHITECTURE.md:628-745`). This file does not replace it: whenever the architectural plan changes, both documents must be kept in sync.
+This file defines repository-wide working rules and records the current implementation order for the target architecture. The source of the architectural plan is `docs/TARGET_ARCHITECTURE.md`, section 14. This file does not replace it: whenever the architectural plan changes, both documents must be kept in sync.
 
 ---
 
@@ -31,6 +31,7 @@ This file defines repository-wide working rules and records the current implemen
 - **Step 2 локально выполнен:** заявленный в источнике критерий подтверждён перечисленными ниже проверками. Это не production rollout: реальные VPS не изменялись и требуют отдельного rollout после inventory/backup.
 - **Step 3 локально реализован и проверен:** локальный критерий двухконтейнерной ноды подтверждён перечисленными ниже реализацией и проверками. Это не production rollout: production и реальные VPS не изменялись, `vpn-step0` не затрагивался.
 - **Step 4 не начат.** Локальное завершение Step 3 не означает выполнения каких-либо задач Step 4.
+- **Целевая модель изменена:** ключ создаёт сам пользователь в `/app`; администратор только читает список клиентов и состояния. Сейчас один активный ключ глобально на пользователя, позже лимит задаётся тарифом. Первая локация — одна FI VPS. Control plane должен объединить frontend/backend в контейнер `panel`, сохранив один PostgreSQL с двумя БД и отдельный `log-server`. Это план, а не реализованный текущий Compose.
 - Первый push конфигурации после `hello` реализован панелью в `backend/internal/agentstream/handler.go`; этот поток сохранён и проверен на reconnect/restart, без второго независимого или дублирующего push.
 
 ### Общий принцип последовательности
@@ -149,66 +150,68 @@ This file defines repository-wide working rules and records the current implemen
 
 **Переход:** локальный барьер Step 3 пройден; Step 4 не начат. Результаты проверок и точные команды зафиксированы выше.
 
-### Step 4. Построить админку клиентов по модели 3x-ui — не начат
+### Step 4. Построить self-service кабинет ключей и read-only админку — не начат
 
-- Расширить `devices` и ввести admin clients API.
-- Вынести изменения VPN-доступа в единый provisioning service.
-- Сделать Dashboard, Nodes и центральный экран Clients.
-- Добавить create/edit/enable/disable/revoke, expiry/quota/reset, UUID rotation.
-- Добавить VLESS URI, QR, config download и subscription link.
-- Показывать desired/applied revision и ошибки sync в UI.
-- Использовать `frontend/admin` как основу будущего единого `panel-web`.
+- Вынести create/revoke/reissue и истечение VPN-доступа в единый provisioning service с транзакцией, revision, sync и acknowledgement.
+- Реализовать `POST /api/v1/me/devices` как идемпотентный get-or-create: активная подписка, effective `max_keys = 1`, сериализация по пользователю и серверный выбор ноды без клиентского `node_id`.
+- Хранить `max_keys` в модели тарифа/подписки без постоянного ограничения схемы на один device. Активация подписки даёт право создать ключ, но не создаёт его автоматически.
+- Добавить per-key `pending/active/failed/revoking` и связь с applied revision; pending/failed ключ не попадает в config/QR/subscription выдачу.
+- Сделать `/app`: вход по email/password, Google и Telegram, создание своего ключа, VLESS URI, QR, config download, subscription link, локация, активность, трафик/лимит, тариф и окончание оплаченного срока.
+- Ограничить key detail/config/QR/file/revoke владельцем на уровне SQL, исправить авторизованную выдачу QR/file и ротацию subscription token при отзыве/перевыпуске.
+- Сделать `/admin` только read-only: все пользователи/ключи, статусы, сроки, трафик, активность, desired/applied revision и ошибки sync; без admin create/edit/enable/disable/revoke/reset/rotate, ручной активации и чужих QR/config/tokens. Существующий admin create-device путь вывести из целевого API.
+- Объединить admin/user frontend в `panel-web`, а Next.js и Go API — в один nonroot контейнер `panel` с supervisor и healthcheck. Сохранить отдельные `postgres` (две БД), `log-server`, `backup` и NPM; убрать неиспользуемую Redis-зависимость до удаления сервиса.
+- Проверить параллельные создания/retries, cross-user доступ, offline/failed/reconnect, отсутствие секретов и подтверждённый отзыв; сохранить один существующий initial push после `hello`.
 
-**Готово, когда:** админ создаёт клиента в UI, получает рабочий QR, подключается реальным клиентом, видит трафик, а disable/revoke подтверждённо закрывает доступ.
+**Готово, когда:** пользователь с активной подпиской сам создаёт ключ, повторные/параллельные запросы не создают второй, после `applied` получает рабочий QR/VLESS URI и подключается реальным клиентом к изолированной ноде. Он видит только свои трафик, активность, тариф и срок. Админ видит всех клиентов, но не имеет API/UI для их изменения или получения материалов подключения. Отзыв/перевыпуск владельцем подтверждённо удаляет старый UUID. Проверки локальные, production не изменяется.
 
-### Step 5. Запустить прямые FI и DE
+### Step 5. Запустить первую прямую FI-ноду
 
-- Добавить корректные `country_code`, region, capacity, enabled/drain.
-- Реализовать выбор ноды внутри выбранной страны.
-- Развернуть независимо Финляндию и Германию.
-- Проверить отсутствие VPN-трафика на control VPS.
+- Добавить `country_code`, region, capacity, enabled/drain и серверный выбор ноды внутри локации без fallback в другую страну.
+- Зарегистрировать одну подготовленную FI VPS; скрыть от пользователя инвентарь, agent credentials и секреты.
+- Развернуть Step 3 `vpn-node` + `decoy-site`, outbound WSS и last-known-good без передачи identity/паролей на ноду.
+- Проверить полный self-service путь с реальным клиентом, QR/VLESS, трафиком/сроком и read-only наблюдением админа.
+- Проверить FI egress IP и отсутствие VPN-трафика на control VPS; disabled/draining нода не получает новых ключей, существующие не переназначаются молча.
+- До реальных платежей использовать только перенесённые/тестовые активные подписки; dev payment stub запрещён в production.
 
-**Готово, когда:** FI-клиент получает FI egress IP, DE-клиент — DE egress IP; выключенная/draining нода не получает новых клиентов; существующие клиенты корректно переназначаются только явной операцией.
+**Готово, когда:** пользователь создаёт ключ через веб и получает FI egress IP после `applied`; control VPS не пропускает VPN-трафик; в UI доступна только FI; следующая локация добавляется без изменения provisioning-контракта.
 
-### Step 6. Добавить каскад RU → FI
+### Step 6. Масштабировать локации и заменяемые ноды
 
-- Добавить `routes`, `route_id` у клиентов и служебный UUID маршрута.
-- Расширить `xray.ConfigBuilder`: RU inbound + FI outbound, FI service client + direct outbound.
-- Обновлять RU и FI как один маршрут с отдельными revision/ack для каждой ноды.
-- Сначала реализовать `full`, затем `split_ru` с DNS/geo-тестами.
-- Добавить UI маршрутов и отображение состояния обеих нод.
-- Проверить failover/rollback при недоступной FI: не выдавать клиенту неподтверждённую рабочую конфигурацию.
+- Добавлять VPS и страны через инвентарь и тот же enroll/WSS/provisioning протокол без изменения self-service API.
+- Показывать только доступные локации; сервер выбирает ноду по online/capacity/drain и распределяет новые ключи между нодами локации.
+- Реализовать замену: enroll новой → проверка → drain старой → явное переназначение → подтверждённая новая выдача → вывод старой после наблюдения.
+- Сохранять UUID при переназначении, где возможно; обновлять endpoint в подписке только после подтверждения новой ноды, без скрытой миграции при отказе.
+- Проверить rollback и запрет автоматического fallback в другую страну.
 
-**Готово, когда:** клиент подключается только к RU; в `full` внешний egress — FI; в `split_ru` проверенные RU-назначения выходят через RU, остальные через FI; отзыв клиента на RU закрывает доступ.
+**Готово, когда:** вторая тестовая нода/локация добавляется конфигурацией и получает self-service ключи с собственным egress; draining и замена/rollback проверены без потери доступа; пользователь видит только доступные локации и свои ключи. Каскад RU → FI — отдельное опциональное расширение после этого шага.
 
 ### Step 7. Довести decoy и защиту нод
 
 - Наполнить сайты, вынести разные варианты контента в версионируемые образы.
-- Проверить REALITY target и fallback внешними HTTPS-пробами.
-- Настроить firewall, rate limits панели, credential rotation и безопасное обновление образов.
-- Проверить отсутствие лишних открытых портов.
+- Проверить REALITY target и fallback внешними HTTPS-пробами; plaintext HTTP `400` успехом не считается.
+- Настроить firewall, rate limits панели и `/sub/`, credential rotation и безопасное обновление образов.
+- Проверить отсутствие лишних портов, утечек identity/secrets и продолжение работы VPN-клиентов.
 
-**Готово, когда:** проверки обычным браузером и TLS-сканером дают ожидаемый результат, VPN-клиенты продолжают работать, управляющие порты из интернета закрыты.
+**Готово, когда:** браузер и TLS-сканер дают ожидаемый результат, VPN-клиенты работают, управляющие порты закрыты из интернета, а компрометация ноды не раскрывает identity, PostgreSQL или admin sessions.
 
 ### Step 8. Перенести действующую установку без потери клиентов
 
-- Развернуть новый control VPS рядом со старой системой.
-- Перенести БД двумя наборами миграций и сохранить существующие UUID.
-- Зарегистрировать существующую VPS как отдельную ноду либо постепенно заменить её FI-нодой.
-- Перевести небольшую тестовую группу, затем остальных.
+- Развернуть новый control VPS рядом со старой системой с единым `panel`, двумя БД, `log-server` и backup.
+- Перенести БД двумя наборами миграций, сохранить UUID и ownership; не создавать replacement-ключи административным путём.
+- Зарегистрировать существующую VPS как ноду либо заменить её FI-нодой по Step 6.
+- Перевести тестовую группу, затем остальных; пользователи видят только собственные перенесённые ключи, сроки и трафик.
 - Настроить новый домен/WSS и только после проверки отключить старую all-in-one панель.
 - Сохранить rollback до завершения наблюдения.
 
-**Готово, когда:** все активные клиенты управляются новой панелью, старые UUID работают или контролируемо перевыпущены, control VPS не пропускает VPN-трафик, rollback проверен.
+**Готово, когда:** все активные клиенты управляются новой панелью, старые UUID работают или контролируемо перевыпущены владельцем, control VPS не пропускает VPN-трафик, ownership сохранён и rollback проверен.
 
-### Step 9. Вернуться к пользовательскому кабинету и Kubernetes
+### Step 9. Добавить реальные платежи, тарифные лимиты и Kubernetes
 
-- Перенести user screens в тот же `panel-web` под `/app`.
-- Исправить авторизованную выдачу QR/file, multi-device и отображение лимитов.
-- Добавить реальные платежи только после стабилизации provisioning.
-- После стабильного Compose подготовить production-grade Kubernetes manifests; текущие minikube-файлы считать только черновиком.
+- После стабилизации provisioning подключить реальные платежи с webhook verification, идемпотентной активацией и продлением; активация не создаёт ключ вместо пользователя, dev stub запрещён в production.
+- Включить tariff-driven `max_keys` и multi-key UI только при лимите больше одного; до явной смены политики сохранять 1. Проверить expiry/quota/reset и смену тарифа без silent deletion.
+- После стабильного Compose подготовить production-grade Kubernetes manifests для `panel`, PostgreSQL и нод; текущие minikube-файлы — только черновик.
 
-**Критерий в источнике:** отдельный блок «Готово, когда» для Step 9 в `docs/TARGET_ARCHITECTURE.md:740-745` не задан. Не выдумывать формальный критерий; при его добавлении сначала синхронизировать источник и этот файл. До этого завершение шага должно опираться на проверяемые результаты всех четырёх перечисленных задач.
+**Критерий в источнике:** отдельный блок «Готово, когда» для Step 9 в разделе 14 `docs/TARGET_ARCHITECTURE.md` не задан. Не выдумывать формальный критерий; завершение опирается на проверяемые результаты всех трёх задач. До платёжного пункта допустимы technical pilot/перенесённые подписки, но не коммерческий запуск через stub; при необходимости ранних продаж платёжный подэтап явно переносится вперёд после Step 4.
 
 ---
 
@@ -237,6 +240,7 @@ This file defines repository-wide working rules and records the current implemen
 - **Step 2 is locally complete:** the criterion stated in the source is supported by the checks listed below. This is not a production rollout: real VPS hosts were not changed and require a separate rollout after inventory/backup.
 - **Step 3 is locally implemented and verified:** the local two-container node criterion is supported by the implementation and checks listed below. This is not a production rollout: production and real VPS hosts were not changed, and `vpn-step0` was not touched.
 - **Step 4 has not started.** Local completion of Step 3 does not mean that any Step 4 tasks have been performed.
+- **The target model has changed:** the user creates their own key in `/app`; the administrator has read-only access to all clients and their states. The current limit is one active key globally per user and will later become tariff-driven. The first location is one FI VPS. The control plane must combine frontend/backend into one `panel` container while retaining one PostgreSQL container with two databases and a separate `log-server`. This is the target plan, not the current Compose implementation.
 - The panel performs the initial configuration push after `hello` in `backend/internal/agentstream/handler.go`; this flow was preserved and verified across reconnect/restart, without a second independent or duplicate push.
 
 ### General sequencing principle
@@ -355,63 +359,65 @@ Every step must end with a verifiable result. Do not proceed to the next step un
 
 **Progression:** the local Step 3 gate has passed; Step 4 has not started. The verification results and exact commands are recorded above.
 
-### Step 4. Build the client admin UI following the 3x-ui model — not started
+### Step 4. Build the self-service key cabinet and read-only admin UI — not started
 
-- Extend `devices` and introduce an admin clients API.
-- Put VPN access changes into a single provisioning service.
-- Build Dashboard, Nodes, and a central Clients screen.
-- Add create/edit/enable/disable/revoke, expiry/quota/reset, and UUID rotation.
-- Add VLESS URI, QR, config download, and subscription link.
-- Show desired/applied revision and sync errors in the UI.
-- Use `frontend/admin` as the basis of the future unified `panel-web`.
+- Put create/revoke/reissue and VPN-access expiry into one provisioning service with a transaction, revision, sync, and acknowledgement.
+- Implement `POST /api/v1/me/devices` as idempotent get-or-create: active subscription, effective `max_keys = 1`, per-user serialization, and server-side node selection without a client-supplied `node_id`.
+- Store `max_keys` on the offering/subscription without permanently limiting the schema to one device. Subscription activation grants entitlement but does not automatically create a key.
+- Add per-key `pending/active/failed/revoking` state and a link to the applied revision; pending/failed keys must not appear in config/QR/subscription delivery.
+- Build `/app`: email/password, Google, and Telegram login; own-key creation; VLESS URI, QR, config download, subscription link, location, activity, traffic/limit, tariff, and paid-period expiry.
+- Restrict key detail/config/QR/file/revoke to the owner in SQL, fix authorized QR/file delivery, and rotate the subscription token on revoke/reissue.
+- Make `/admin` read-only: all users/keys, states, expiry, traffic, activity, desired/applied revision, and sync errors; no admin create/edit/enable/disable/revoke/reset/rotate, manual activation, or access to other users' QR/config/tokens. Remove the existing admin create-device path from the target API.
+- Merge admin/user frontends into `panel-web`, and Next.js plus the Go API into one nonroot `panel` container with a supervisor and healthcheck. Retain separate `postgres` (two databases), `log-server`, `backup`, and NPM; remove the unused Redis code dependency before deleting the service.
+- Test concurrent creation/retries, cross-user access, offline/failed/reconnect, secret exclusion, and confirmed revoke; preserve the single existing initial push after `hello`.
 
-**Done when:** an admin creates a client in the UI, obtains a working QR, connects with a real client, sees traffic, and disable/revoke verifiably closes access.
+**Done when:** a user with an active subscription creates their own key, repeated/concurrent requests do not create a second one, and only after `applied` the user receives a working QR/VLESS URI and connects a real client to the isolated node. The user sees only their own traffic, activity, tariff, and expiry. The administrator sees all clients but has no API/UI to modify them or obtain connection materials. Owner revoke/reissue verifiably removes the old UUID. Checks are local; production remains unchanged.
 
-### Step 5. Launch direct FI and DE nodes
+### Step 5. Launch the first direct FI node
 
-- Add correct `country_code`, region, capacity, and enabled/drain.
-- Implement node selection within the chosen country.
-- Deploy Finland and Germany independently.
-- Verify that no VPN traffic passes through the control VPS.
+- Add `country_code`, region, capacity, enabled/drain, and server-side node selection within a location without cross-country fallback.
+- Register one prepared FI VPS; hide inventory, agent credentials, and secrets from users.
+- Deploy the Step 3 `vpn-node` + `decoy-site`, outbound WSS, and last-known-good without sending identity/password data to the node.
+- Verify the full self-service path with a real client, QR/VLESS, traffic/expiry, and read-only admin observation.
+- Verify FI egress IP and no VPN traffic on the control VPS; disabled/draining nodes receive no new keys and existing clients are not silently reassigned.
+- Until real payments exist, use only migrated/test active subscriptions; the dev payment stub is prohibited in production.
 
-**Done when:** an FI client gets an FI egress IP and a DE client gets a DE egress IP; a disabled/draining node receives no new clients; existing clients are correctly reassigned only by an explicit operation.
+**Done when:** a user creates a key through the web and receives an FI egress IP after `applied`; the control VPS carries no VPN traffic; only FI is visible in the UI; the next location can be added without changing the provisioning contract.
 
-### Step 6. Add the RU → FI cascade
+### Step 6. Scale locations and replaceable nodes
 
-- Add `routes`, client `route_id`, and a service route UUID.
-- Extend `xray.ConfigBuilder`: RU inbound + FI outbound, FI service client + direct outbound.
-- Update RU and FI as one route with separate revision/ack for each node.
-- Implement `full` first, then `split_ru` with DNS/geo tests.
-- Add route UI and state display for both nodes.
-- Verify failover/rollback when FI is unavailable: do not issue an unconfirmed working configuration to the client.
+- Add VPS hosts and countries through inventory and the same enroll/WSS/provisioning protocol without changing the self-service API.
+- Show only available locations; the server selects nodes by online/capacity/drain and distributes new keys across nodes in a location.
+- Implement replacement: enroll new node → verify → drain old node → explicit reassignment → confirmed new delivery → retire old node after observation.
+- Preserve UUIDs during reassignment where possible; update the subscription endpoint only after the new node confirms, with no hidden migration on failure.
+- Verify rollback and prohibit automatic fallback to another country.
 
-**Done when:** the client connects only to RU; in `full`, external egress is FI; in `split_ru`, verified RU destinations exit through RU and the rest through FI; revoking the client on RU closes access.
+**Done when:** a second test node/location is added through configuration and receives self-service keys with its own egress; draining and replacement/rollback pass without access loss; users see only available locations and their own keys. The RU → FI cascade is a separate optional extension after this step.
 
 ### Step 7. Finish decoy and node hardening
 
 - Populate sites and put different content variants into versioned images.
-- Verify REALITY target and fallback with external HTTPS probes.
-- Configure firewall, panel rate limits, credential rotation, and safe image updates.
-- Verify that no unnecessary ports are open.
+- Verify REALITY target and fallback with external HTTPS probes; plaintext HTTP `400` is not success.
+- Configure firewall, panel and `/sub/` rate limits, credential rotation, and safe image updates.
+- Verify no unnecessary ports or identity/secret leaks and that VPN clients continue working.
 
-**Done when:** ordinary-browser and TLS-scanner checks produce the expected result, VPN clients continue working, and management ports are closed from the internet.
+**Done when:** ordinary-browser and TLS-scanner checks produce the expected result, VPN clients work, management ports are closed from the internet, and node compromise does not expose identity, PostgreSQL, or admin sessions.
 
 ### Step 8. Migrate the live installation without losing clients
 
-- Deploy a new control VPS alongside the old system.
-- Migrate the databases using two migration sets and preserve existing UUIDs.
-- Register the existing VPS as a separate node or gradually replace it with an FI node.
-- Move a small test group first, then everyone else.
+- Deploy a new control VPS alongside the old system with unified `panel`, two databases, `log-server`, and backup.
+- Migrate both databases with their migration sets, preserving UUIDs and ownership; do not create replacement keys through an administrative path.
+- Register the existing VPS as a node or replace it with an FI node using Step 6.
+- Move a small test group, then everyone else; users see only their own migrated keys, expiry, and traffic.
 - Configure the new domain/WSS and disable the old all-in-one panel only after verification.
 - Preserve rollback until observation is complete.
 
-**Done when:** all active clients are managed by the new panel, old UUIDs work or are controllably reissued, the control VPS carries no VPN traffic, and rollback is verified.
+**Done when:** all active clients are managed by the new panel, old UUIDs work or are controllably reissued by their owner, the control VPS carries no VPN traffic, ownership is preserved, and rollback is verified.
 
-### Step 9. Return to the user cabinet and Kubernetes
+### Step 9. Add real payments, tariff limits, and Kubernetes
 
-- Move user screens into the same `panel-web` under `/app`.
-- Fix authorized QR/file delivery, multi-device support, and limit display.
-- Add real payments only after provisioning stabilizes.
-- After Compose is stable, prepare production-grade Kubernetes manifests; treat current minikube files only as a draft.
+- After provisioning stabilizes, add real payments with webhook verification, idempotent activation, and renewal; activation does not create a key for the user, and the dev stub is prohibited in production.
+- Enable tariff-driven `max_keys` and multi-key UI only when the limit exceeds one; retain one until policy explicitly changes. Verify expiry/quota/reset and tariff changes without silent deletion.
+- After Compose is stable, prepare production-grade Kubernetes manifests for `panel`, PostgreSQL, and nodes; treat current minikube files only as a draft.
 
-**Criterion in the source:** `docs/TARGET_ARCHITECTURE.md:740-745` defines no separate "Done when" block for Step 9. Do not invent a formal criterion; if one is added, synchronize the source and this file first. Until then, completion must be based on verifiable results for all four listed tasks.
+**Criterion in the source:** section 14 of `docs/TARGET_ARCHITECTURE.md` defines no separate "Done when" block for Step 9. Do not invent a formal criterion; completion must be based on verifiable results for all three tasks. Before the payment task, technical pilots/migrated subscriptions are allowed, but not commercial launch through the stub; if earlier sales are required, explicitly move the payment substep forward after Step 4.
